@@ -24,8 +24,11 @@ func EnhanceFrame(frame image.Image, picture image.Rectangle, contrast, sharpnes
 	gain := float64(contrast) / 100
 	for y := range curve {
 		t := (float64(y) - 127.5) / 127.5
-		// Monotonic even at maximum contrast, with fixed black and white.
-		curve[y] = int(math.Round(127.5 * gain * t * (1 - t*t) / (1 + gain*t*t)))
+		// Monotonic even at maximum contrast, with fixed black and white
+		// and a smooth roll-off in deep shadows and bright highlights.
+		f := 127.5 * gain * t * (1 - t*t) / (1 + gain*t*t)
+		f *= 1 - 0.5*math.Abs(t)
+		curve[y] = int(math.Round(f))
 	}
 	for y := picture.Min.Y; y < picture.Max.Y; y++ {
 		for x := picture.Min.X; x < picture.Max.X; x++ {
@@ -45,8 +48,21 @@ func EnhanceFrame(frame image.Image, picture image.Rectangle, contrast, sharpnes
 			detail := max(0, v-blur-2) - max(0, blur-v-2)
 			boost := min(18, max(-18, detail*sharpness/100))
 			boost = min(max(a, b, c, d, v)+4-v, max(min(a, b, c, d, v)-4-v, boost))
-			delta := curve[v] + boost
 			p := out.Pix[y*out.Stride+4*x:]
+			hiCh := max(int(p[0]), int(p[1]), int(p[2]))
+			loCh := min(int(p[0]), int(p[1]), int(p[2]))
+			headroom := 255 - hiCh
+			if boost > 0 && hiCh > 200 {
+				boost = boost * headroom / 55
+			} else if boost < 0 && loCh < 55 {
+				boost = boost * loCh / 55
+			}
+			delta := curve[v] + boost
+			if delta > headroom {
+				delta = headroom
+			} else if delta < -loCh {
+				delta = -loCh
+			}
 			for i := range 3 {
 				p[i] = uint8(max(0, min(255, int(p[i])+delta)))
 			}

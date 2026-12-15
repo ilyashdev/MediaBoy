@@ -56,6 +56,12 @@ func measureDetail(f image.Image, picture image.Rectangle, contrast, sharpness i
 	span := percentile((n*95+99)/100) - percentile((n*5+99)/100)
 	// Limit gain in fades, near-flat frames and already punchy scenes.
 	targetC := min(100, contrast*min(200, max(0, 300-span), 4*span)/100)
+	hiPct := (bins[14] + bins[15]) * 100 / max(1, n)
+	loPct := (bins[0] + bins[1]) * 100 / max(1, n)
+	if extremePct := max(hiPct, loPct); extremePct > 20 {
+		scale := max(20, 100-(extremePct-20)*2)
+		targetC = targetC * scale / 100
+	}
 	targetS := min(100, sharpness*min(125, max(30, 145-4*edges/n), 4*span)/100)
 	return detailTarget{bins, targetC, targetS}
 }

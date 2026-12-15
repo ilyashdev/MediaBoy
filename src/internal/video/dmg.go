@@ -71,19 +71,28 @@ func (ts *dmgToneState) next(src image.Image) ([256]byte, bool) {
 		}
 		return 255
 	}
-	p5, p95 := pct((n*5+99)/100), pct((n*95+99)/100)
+	p2, p98 := pct((n*2+99)/100), pct((n*98+99)/100)
+	hiPct := (bins[14] + bins[15]) * 100 / max(1, n)
+	loPct := (bins[0] + bins[1]) * 100 / max(1, n)
 	targetLo, targetHi := 0, 255
-	if span := p95 - p5; span >= 20 && span < 220 {
+	if span := p98 - p2; span >= 20 && span < 220 {
 		// Limit contrast gain to 1.6x so dark/flat scenes don't blow up noise.
 		minSpan := int(math.Round(239.0 / 1.6))
 		if span < minSpan {
-			mid := (p5 + p95) / 2
+			mid := (p2 + p98) / 2
 			targetLo = max(0, mid-minSpan/2)
 			targetHi = min(255, targetLo+minSpan)
 			targetLo = max(0, targetHi-minSpan)
 		} else {
-			targetLo, targetHi = p5, p95
+			targetLo, targetHi = p2, p98
 		}
+	}
+	if hiPct > 25 && hiPct >= loPct {
+		targetHi = 255
+		targetLo = min(targetLo, p2/2)
+	} else if loPct > 25 && loPct > hiPct {
+		targetLo = 0
+		targetHi = max(targetHi, 255-(255-p98)/2)
 	}
 	change := 0
 	for i, k := range bins {
@@ -107,6 +116,26 @@ func (ts *dmgToneState) next(src image.Image) ([256]byte, bool) {
 		for i := 1; i < 255; i++ {
 			v := 8 + (i-ts.lo)*239/(ts.hi-ts.lo)
 			lut[i] = byte(max(0, min(255, v)))
+		}
+	}
+	if hiPct > 25 {
+		knee := min(100, (hiPct-25)*2)
+		for i := 1; i < 255; i++ {
+			v := int(lut[i])
+			if v > 170 {
+				pull := (v - 170) * (255 - v) * knee * 22 / (42 * 43 * 100)
+				lut[i] = byte(v - pull)
+			}
+		}
+	}
+	if loPct > 25 {
+		knee := min(100, (loPct-25)*2)
+		for i := 1; i < 255; i++ {
+			v := int(lut[i])
+			if v < 85 {
+				lift := v * (85 - v) * knee * 22 / (42 * 43 * 100)
+				lut[i] = byte(v + lift)
+			}
 		}
 	}
 	// Move each threshold out of dense fills. Limit motion within a shot

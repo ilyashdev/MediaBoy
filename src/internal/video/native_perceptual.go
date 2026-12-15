@@ -102,7 +102,7 @@ func nativeTolerance(src image.Image, k, q int) int {
 		lo, hi = min(lo, v), max(hi, v)
 	}
 	switch {
-	case hi-lo < 24:
+	case hi-lo < 24 && (hi-lo < 8 || (hi < 216 && lo > 40)):
 		return q * 2
 	case hi-lo >= 96:
 		return q / 2

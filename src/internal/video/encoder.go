@@ -284,13 +284,19 @@ func (e *encoder) bestTiles(r, g, b []uint8, rBase int, rp *roundedPalette) []ti
 	return e.tiles
 }
 
-// gbvp3Worst is how many badly matched pixels each worker keeps to restart
-// unused colours from.
-const gbvp3Worst = 8
+// gbvp3Worst is how many distinct badly matched RGB555 colours each worker
+// keeps to restart unused colours from.
+const gbvp3Worst = gbPaletteLen
 
 type worstPixel struct {
 	dist    uint32
+	pos     int
+	key     uint16
 	r, g, b uint8
+}
+
+func worstBetter(a, b worstPixel) bool {
+	return a.dist > b.dist || (a.dist == b.dist && a.pos < b.pos)
 }
 
 // Each worker owns one histogram across successive palette iterations.
@@ -300,18 +306,27 @@ type palettePartial struct {
 	worst []worstPixel
 }
 
-// keepWorst adds p to list, which holds the worst pixels so far.
+// keepWorst adds p to list, keeping at most gbvp3Worst distinct RGB555 keys
+// with the highest distance (and earliest pixel position on ties).
 func keepWorst(list []worstPixel, p worstPixel) []worstPixel {
+	for i := range list {
+		if list[i].key == p.key {
+			if worstBetter(p, list[i]) {
+				list[i] = p
+			}
+			return list
+		}
+	}
 	if len(list) < gbvp3Worst {
 		return append(list, p)
 	}
 	least := 0
 	for i := range list {
-		if list[i].dist < list[least].dist {
+		if worstBetter(list[least], list[i]) {
 			least = i
 		}
 	}
-	if p.dist > list[least].dist {
+	if worstBetter(p, list[least]) {
 		list[least] = p
 	}
 	return list
@@ -348,7 +363,15 @@ func (e *encoder) paletteStep(r, g, b []uint8, palette, next []encColor, nRows i
 					p.hist[c][0][r[off+x]]++
 					p.hist[c][1][g[off+x]]++
 					p.hist[c][2][b[off+x]]++
-					p.worst = keepWorst(p.worst, worstPixel{d[x][c], r[off+x], g[off+x], b[off+x]})
+					key := uint16(r[off+x]>>3) | uint16(g[off+x]>>3)<<5 | uint16(b[off+x]>>3)<<10
+					p.worst = keepWorst(p.worst, worstPixel{
+						dist: d[x][c],
+						pos:  off + x,
+						key:  key,
+						r:    r[off+x],
+						g:    g[off+x],
+						b:    b[off+x],
+					})
 				}
 			}
 		})
@@ -359,9 +382,19 @@ func (e *encoder) paletteStep(r, g, b []uint8, palette, next []encColor, nRows i
 	var worst []worstPixel
 	for w := range parts {
 		score += parts[w].score
-		worst = append(worst, parts[w].worst...)
+		for _, wp := range parts[w].worst {
+			worst = keepWorst(worst, wp)
+		}
 	}
-	slices.SortFunc(worst, func(a, b worstPixel) int { return int(b.dist) - int(a.dist) })
+	slices.SortFunc(worst, func(a, b worstPixel) int {
+		if a.dist != b.dist {
+			if a.dist > b.dist {
+				return -1
+			}
+			return 1
+		}
+		return a.pos - b.pos
+	})
 	for i := range next {
 		var hist [3][256]uint32
 		var n uint32
