@@ -78,7 +78,7 @@ DEF run_return     EQU $FFA8 ; stream position after a run op
 DEF hole_limit     EQU $FFAA ; banks below this one that MBC1 cannot map are skipped
 DEF compression_jr EQU $FFFD ; "jr n" to the op's code
 
-DEF OP_SAME   EQU ((9 - 0) * 3 + 7) << 1 ; patch op without patches
+DEF OP_SAME   EQU ((9 - 0) * 3 + 34) << 1 ; patch op without patches
 DEF OP_RETURN EQU 8
 DEF PALETTE_SAME EQU $80 ; count bit: no colours follow, keep the last ones
 
@@ -89,10 +89,17 @@ RunStub::            ; op 2
     jp Run
 ReturnStub::         ; op 8
     jp Return
+FillStub::           ; op 14
+    jp FillLine
+SpanStubs::          ; ops 20,26,...,62: 3,5,...,17 consecutive SCYs
+FOR n, 3, 18, 2
+    jp Span{d:n}
+ENDR
 
 ; Patch op: up to 9 (SCY value, slot address low byte) pairs, h is the slot's
 ; page. op = ((9 - n) * 3 + 7) << 1
 Patches::
+    ASSERT Patches == 33
 REPT 9
     pop de
     ld l, d
@@ -359,18 +366,19 @@ MACRO INIT_PLAYBACK
     ldh [repeat_bank + 1], a
     ld [MBC5_bank_high], a
     ld [MBC1_bank_upper], a
-    ; Audio starts at 1:4001
+    ; Audio begins in ROM0. SP reaches $4000 exactly between chunks,
+    ; and audio_bank already maps bank 1 for the continuation.
     inc a
     ldh [audio_bank], a
-    ldh [audio_address], a
     ldh [frame_repeat], a ; 1: FrameStart reads a new frame
     ld [MBC5_bank_low], a
-    ld a, $40
+    ld a, LOW(AudioStart)
+    ldh [audio_address], a
+    ld a, HIGH(AudioStart)
     ldh [audio_address + 1], a
 
     ld c, LOW(rSCY) ; c is rSCY when entering Main
-    ; Audio comes first, the first byte at ROM1 is the first video bank
-    ld a, [$4000]
+    ld a, [FirstVideoBank]
     ld b, a
     ld [MBC5_bank_low], a
     rlca
@@ -444,7 +452,7 @@ FOR X, 256
 ENDR
 ENDM
 
-    ASSERT RunStub == 0 && ReturnStub == 3 && Patches == 6
+    ASSERT RunStub == 0 && ReturnStub == 3 && FillStub == 6 && SpanStubs == 9
 
 ; "No change" ops for the lines of a run, then the way back to the stream.
 SECTION "Run table", ROM0
@@ -701,9 +709,68 @@ ENDR
 
 ; LY 152: the last 12 samples of the 156.
 UnpackPCM3::
+    ; Save the current field's last sample before unpacking the next one.
+    ld a, [play_buffer + 153]
+    ld [play_buffer + 156], a
     ld b, HIGH(play_buffer)
     ld h, HIGH(NR50Low)
 REPT 3
     UNPACK4
 ENDR
-    jp VBlank
+    ; $FF in the padding byte repeats the single silent chunk in ROM0.
+    ld a, d
+    cp $FF
+    jr nz, .ready
+    ld sp, AudioStart
+.ready
+    ; LY 153 reads as zero. Use the saved sample, with the same 10 cycles
+    ; before the NR50 write as VBlank and the visible scanlines.
+    halt
+    nop
+    xor a
+    ldh [rIF], a
+REPT 6
+    nop
+ENDR
+    ld a, [play_buffer + 156]
+    ldh [rNR50], a
+    jp ReturnToMain
+
+; A = slot low byte. With the stub and final jump, 184 M-cycles
+; (201 after bank switch), plus one at a page boundary. D is the
+; byte that Main already fetched after the op.
+FillLine::
+    inc sp
+    ld a, d
+REPT 20
+    ld [hli], a
+ENDR
+    ld a, l
+    sub 20
+    ld l, a
+    jp WaitForInterrupt
+
+; The slot page is in H. First pair: destination low byte, first SCY.
+; Then SCYs in pairs. INC L cannot carry as slots end before offset 240.
+; 145 + 9*(n-1)/2 M-cycles, +17 after bank switch, +43 on run return.
+FOR n, 3, 18, 2
+Span{d:n}::
+    pop de
+    ld l, e
+    ld [hl], d
+    inc l
+REPT (n - 1) / 2
+    pop de
+    ld [hl], e
+    inc l
+    ld [hl], d
+    inc l
+ENDR
+    ld l, a
+    jp WaitForInterrupt
+ENDR
+
+; Reserve the payload so a larger player cannot silently overwrite it.
+SECTION "Embedded audio", ROM0[$4000 - 177 * CHUNK_BYTES - 1]
+FirstVideoBank:: db 0
+AudioStart:: ds 177 * CHUNK_BYTES

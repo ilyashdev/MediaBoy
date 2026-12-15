@@ -194,7 +194,12 @@ func RunGBPipelineFrame(src image.Image, cfg core.ConvertConfig) (image.Image, e
 		filtered = cropped
 	}
 
-	processed := applyDownscaleAndSharpen(filtered, scaleFactor, cfg)
+	// FFmpeg may have scaled the frame already. A second 1:1 pass through
+	// nearest/area would truncate RGB to five bits before palette fitting.
+	processed := filtered
+	if scaleFactor != 1 || cfg.SharpenEnabled {
+		processed = applyDownscaleAndSharpen(filtered, scaleFactor, cfg)
+	}
 
 	if cfg.PosterizeEnabled {
 		processed = applyPosterize(processed, cfg.PosterizeLevels)
@@ -203,7 +208,16 @@ func RunGBPipelineFrame(src image.Image, cfg core.ConvertConfig) (image.Image, e
 		processed = applyDither(processed, cfg)
 	}
 
-	return clearBars(EnsureGBSize(processed), picture), nil
+	frame := EnsureGBSize(processed)
+	ordered := cfg.TVPOrdered && cfg.VideoCodec == core.CodecTVP
+	lcd := cfg.TVPLCD && cfg.VideoCodec == core.CodecTVPDMG
+	if cfg.VideoCodec.IsTVP() && (lcd || ordered) {
+		frame = displayFilter(frame, picture, lcd, ordered)
+	}
+	if cfg.VideoContrast > 0 || cfg.VideoSharpness > 0 {
+		return EnhanceFrame(frame, picture, cfg.VideoContrast, cfg.VideoSharpness), nil
+	}
+	return clearBars(frame, picture), nil
 }
 
 func getBilateral(origSrc image.Image, effectiveCrop image.Rectangle, cropped image.Image, cfg core.ConvertConfig, cache *BilCache) image.Image {

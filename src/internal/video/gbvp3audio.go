@@ -68,20 +68,25 @@ func gbvp3Condition(pcm []byte) []float64 {
 	att := math.Exp(-1 / (0.005 * audioRate))
 	rel := math.Exp(-1 / (0.150 * audioRate))
 	var env float64
-	for i, v := range x {
-		a := math.Abs(v)
+	// Advance the envelope by two attack times so the leading edge of
+	// a loud sound doesn't determine the gain of the entire clip.
+	lookahead := min(n, audioRate/100)
+	for i := 0; i < n+lookahead; i++ {
+		a := 0.0
+		if i < n {
+			a = math.Abs(x[i])
+		}
 		if a > env {
 			env = att*env + (1-att)*a
 		} else {
 			env = rel*env + (1-rel)*a
 		}
-		if env > threshold {
-			x[i] = v * math.Pow(env/threshold, 1/ratio-1)
+		if i >= lookahead && env > threshold {
+			x[i-lookahead] *= math.Pow(env/threshold, 1/ratio-1)
 		}
 	}
 
-	// Make-up gain: the 99.9th percentile peak lands at 0.9, then a soft clip
-	// rounds off what is left above it.
+	// Keep the main signal linear. Apply a soft knee only to peaks.
 	if n == 0 {
 		return x
 	}
@@ -94,9 +99,13 @@ func gbvp3Condition(pcm []byte) []float64 {
 	if peak < 1e-4 {
 		return x
 	}
-	gain := 0.9 / peak
+	gain := 0.92 / peak
 	for i, v := range x {
-		x[i] = math.Tanh(v * gain)
+		v *= gain
+		if a := math.Abs(v); a > 0.9 {
+			v = math.Copysign(0.9+0.1*math.Tanh((a-0.9)*10), v)
+		}
+		x[i] = v
 	}
 	return x
 }

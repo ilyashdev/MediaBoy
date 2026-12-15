@@ -53,6 +53,7 @@ func (gs *gifEditorState) startEstimate(gen int) {
 	gs.estCancel = cancel
 	src, cfg, cached, procGen, cache := gs.srcFrames, gs.cfg, gs.procFrames, gs.procGen, gs.palCache
 	fps, audio := gs.encodeParams()
+	delays := gs.delays
 	videoMode, videoPath, videoFPS, srcSize := gs.videoMode, gs.videoSrcPath, gs.targetFPS, gs.srcSize
 	fit := gs.fitMode()
 
@@ -73,7 +74,24 @@ func (gs *gifEditorState) startEstimate(gen int) {
 		var est video.Estimate
 		var fitEst video.FitEstimate
 		if err == nil {
-			if fit {
+			frames, err = adjustFrames(ctx, frames, cfg, srcSize)
+		}
+		if err == nil {
+			if !videoMode {
+				if cfg.VideoCodec.IsTVP() {
+					res, err2 := video.BuildTVPGIF(ctx, frames, delays, cfg, fit, nil)
+					err = err2
+					fitEst = video.FitEstimate{Result: res, FPS: video.GIFFPS(delays), MaxMB: cfg.MaxVideoMB, Quality: res.Quality}
+				} else if fit {
+					fitEst, err = video.EstimateGIFFit(ctx, frames, delays, cfg.MaxVideoMB, cache)
+				} else {
+					est, err = video.EstimateGIF(ctx, frames, delays, cfg.Quality, cache)
+				}
+			} else if cfg.VideoCodec.IsTVP() {
+				res, err2 := video.BuildTVP(ctx, frames, audio, fps, cfg, fit, nil)
+				err = err2
+				fitEst = video.FitEstimate{Result: res, FPS: fps, MaxMB: cfg.MaxVideoMB, Quality: res.Quality}
+			} else if fit {
 				fitEst, err = video.EstimateFit(ctx, frames, audio, fps, cfg.MaxVideoMB, cache, nil)
 			} else {
 				est, err = video.EstimateROM(ctx, frames, audio, fps, cfg.Quality, cache)
@@ -88,7 +106,7 @@ func (gs *gifEditorState) startEstimate(gen int) {
 				gs.estimateLbl.SetText("Could not estimate the ROM size: " + err.Error())
 				return
 			}
-			if fit {
+			if fit || cfg.VideoCodec.IsTVP() {
 				gs.fitEst = &fitEst
 			} else {
 				gs.estimate = &est
@@ -100,7 +118,7 @@ func (gs *gifEditorState) startEstimate(gen int) {
 
 // fitMode is "Fit by lowering the quality": the estimate is then the fit.
 func (gs *gifEditorState) fitMode() bool {
-	return gs.videoMode && gs.overflow == overflowQuality
+	return gs.overflow == overflowQuality
 }
 
 // refreshEstimate words the estimate for the current Max ROM and overflow
@@ -110,13 +128,32 @@ func (gs *gifEditorState) refreshEstimate() {
 		return
 	}
 	maxMB := gs.cfg.MaxVideoMB
-	if maxMB <= 0 || !gs.videoMode {
+	if maxMB <= 0 {
 		maxMB = 8
+	}
+	if f := gs.fitEst; f != nil && gs.cfg.VideoCodec.IsTVP() {
+		name := "TVP"
+		if gs.cfg.VideoCodec.IsDMG() {
+			name = "TVP DMG"
+		}
+		usedSec, totalSec := float64(f.FramesUsed)/f.FPS, f.Seconds()
+		if !gs.videoMode {
+			usedSec = video.GIFDuration(gs.delays, f.FramesUsed)
+			totalSec = video.GIFDuration(gs.delays, f.FramesTotal)
+		}
+		if gs.fitMode() {
+			gs.estimateLbl.SetText(fmt.Sprintf("%s %s / %s ROM · %.1f of %.1f s (~%d %% quality)",
+				name, formatBytes(f.Used), formatBytes(len(f.ROM)), usedSec, totalSec, video.PercentFromQuality(f.Quality)))
+		} else {
+			gs.estimateLbl.SetText(fmt.Sprintf("%s %s / %s ROM · %.1f of %.1f s",
+				name, formatBytes(f.Used), formatBytes(len(f.ROM)), usedSec, totalSec))
+		}
+		return
 	}
 	if f := gs.fitEst; f != nil && gs.fitMode() {
 		if f.Truncated() {
-			gs.estimateLbl.SetText(fmt.Sprintf("Even at %d %% quality %d MB holds only %.1f of %.1f s — the rest is dropped.",
-				video.MinPercent, maxMB, float64(f.FramesUsed)/f.FPS, f.Seconds()))
+			gs.estimateLbl.SetText(fmt.Sprintf("Best fit at %d %% quality in %d MB keeps %.1f of %.1f s — the rest is dropped.",
+				video.PercentFromQuality(f.Quality), maxMB, float64(f.FramesUsed)/f.FPS, f.Seconds()))
 		} else {
 			gs.estimateLbl.SetText(fmt.Sprintf("ROM ≈ %s → %s cartridge. The whole %.1f s clip fits into %d MB at about %d %% quality.",
 				formatBytes(f.Used), formatBytes(len(f.ROM)), f.Seconds(), maxMB, video.PercentFromQuality(f.Quality)))

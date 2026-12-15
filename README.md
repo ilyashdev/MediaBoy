@@ -2,36 +2,87 @@
 
 <img src="logo.png" alt="MediaBoy" width="96" align="left" />
 
-MediaBoy is a desktop app that turns photos, GIFs, videos and music into real
+MediaBoy is a desktop app and CLI tool that turns photos, GIFs, videos and music into real
 **Game Boy / Game Boy Color ROMs**. It wraps the [GBDK-2020](https://github.com/gbdk-2020/gbdk-2020)
-toolchain for compilation and plays full-motion video on real CGB hardware with
-**GBVP3**, its own video player derived from [GBVideoPlayer2](https://github.com/LIJI32/GBVideoPlayer2).
+toolchain for still images and music, and plays full-motion video on real hardware with
+**TVP (Tile Video Player)** as the default engine for CGB and DMG, alongside the legacy
+**GBVP3** player derived from [GBVideoPlayer2](https://github.com/LIJI32/GBVideoPlayer2).
 
 ![platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-blue)
 ![license](https://img.shields.io/badge/license-MIT-green)
 
+## Contents
+
+- [Features](#features)
+  - [TVP settings](#tvp-settings)
+- [Getting the dependencies](#getting-the-dependencies)
+- [Usage](#usage)
+- [Command line](#command-line)
+  - [Video contrast and sharpness](#video-contrast-and-sharpness)
+- [Building from source](#building-from-source)
+- [Project layout](#project-layout)
+- [TVP: how tile video works](#tvp-how-tile-video-works)
+- [GBVP3: how video works](#gbvp3-how-video-works)
+- [Support the author](#support-the-author)
+- [Development](#development)
+- [License](#license)
+- [Credits](#credits)
+
 ## Features
 
-- **Image → ROM** — crop, downscale and convert a photo to a CGB ROM. HiColor
+- **Image -> ROM**: crop, downscale and convert a photo to a CGB ROM. HiColor
   mode squeezes ~288 colours per frame via per-scanline palette swaps. The same
   ROM also runs on an original (non-colour) Game Boy, falling back to a grayscale
-  copy of the picture. Press **START** to print on a Game Boy Printer — the image
+  copy of the picture. Press **START** to print on a Game Boy Printer; the image
   feeds out on screen in step with the print as it happens.
-- **Image gallery** — bundle several pictures into one ROM with ◀▶ switching.
+- **Image gallery**: bundle several pictures into one ROM with Left/Right switching.
   Each image carries its own grayscale copy used both for the original-GB fallback
   and for **START**-to-print on the Game Boy Printer, so any image in the gallery
   can be printed, repeatedly, on both GB and GBC.
-- **GIF / Video → ROM** — convert an animated GIF or any `ffmpeg`-readable video
-  into a CGB full-motion video ROM played by **GBVP3** (see below). The encoder
-  is native Go, multithreaded across CPU cores, no external tools needed.
-  Includes audio, fps presets (12/15/24/30/60, down-sample only), quality in
-  percent, a live estimate of the ROM and cartridge size before compiling, a
-  per-ROM size cap (1–8 MB) with trim / fit / split options, where fit
+- **GIF / Video -> ROM**: convert an animated GIF or any `ffmpeg`-readable video
+  into a full-motion video ROM played by **TVP** (default for both GIF and
+  video, CGB or DMG) or **GBVP3** (selectable via `-codec gbvp3` or the codec
+  menu, see below). The encoder is native Go, multithreaded across CPU cores,
+  no external tools needed. Includes audio (for video), fps presets
+  (12/15/20/24/30/60, or custom/fractional rates like 12.5 in Video), quality
+  in percent, a live estimate of the ROM and cartridge size before compiling,
+  and a per-ROM size cap (1-8 MB) with trim / fit / split options, where fit
   holds the whole clip at the best quality the size allows.
-- **Music → ROM** — a playlist player with cover art, title, track number,
+- **TVP (Tile Video Player, GBC)**: default video engine for Game Boy Color with
+  160x144 tile playback and 4-bit CH3 audio (9198 Hz). Uses adaptive tile training,
+  one-frame lookahead, dynamic mid-frame palette splits (`-raster auto|off|max`),
+  two sprites, sub-tile scrolling, and single-refresh cadence (e.g. 2-3-2-3 for
+  24 fps).
+- **TVP DMG (Game Boy, 4 shades)**: exports `.gb` ROMs with CH3 audio for the
+  original Game Boy at up to 19.9 fps (higher rates are resampled to keep
+  playback speed). Uses adaptive tone mapping, edge-aware dithering, shared VRAM
+  caching, and row-delta map compression (`-codec tvp-dmg`, trim only).
+- **Auto detail**: adapts contrast and sharpening per frame using the contrast
+  and sharpness sliders as reference strengths, smoothing across similar frames
+  and resetting on scene cuts (`-auto-detail`).
+- **Music -> ROM**: a playlist player with cover art, title, track number,
   play/pause, elapsed time and a progress bar. PCM uses NR50 and NR51 together
   for 43 output levels (instead of 8), noise-shaped, at up to 16384 Hz on CGB;
   tracks play one after another. MIDI and audio can also become chiptune.
+
+### TVP settings
+
+- **Quality** (`-quality`, 30-100%, default 75%): controls how aggressively the
+  encoder reuses tiles from previous frames. Higher values keep more detail and
+  reduce shimmer, at the cost of a larger ROM.
+- **Extra colors** (`-raster auto|off|max`, default `auto`): swaps palette entries
+  mid-frame on GBC. `auto` adds splits when ROM space allows, `off` keeps a
+  single 32-color palette per frame for a smaller ROM and faster encoding, and
+  `max` uses splits on every frame for richer colors.
+- **Real screen colors** (`-lcd`): on GBC, adjusts colors for a real Game Boy
+  Color LCD (leave off for standard emulators). On DMG, lifts dark midtones for
+  a non-backlit Game Boy screen.
+- **Smooth gradients** (`-ordered`, GBC): adds subtle ordered dithering on flat
+  gradients to reduce banding, making fine detail slightly softer.
+- **Softer color matching** (`-near-palette`, GBC): reuses colors within one
+  RGB555 step between frames to save ROM space with minimal color shift.
+- **Compact audio** (`-near-audio`, GBC): allows 1-step rounding on 4-bit CH3
+  audio samples to compress audio further; may add faint hiss.
 
 ## Getting the dependencies
 
@@ -74,12 +125,16 @@ Every conversion also runs without the GUI. With no arguments MediaBoy opens
 the window; with a command it converts and exits:
 
 ```bash
-MediaBoy image photo.jpg                       # → out/photo.gbc
-MediaBoy gallery a.jpg b.png c.jpg -name trip  # → out/trip.gbc
+MediaBoy image photo.jpg                          # -> out/photo.gbc
+MediaBoy gallery a.jpg b.png c.jpg -name trip     # -> out/trip.gbc
 MediaBoy gif cat.gif -quality 60 -letterbox
-MediaBoy video clip.mp4 -fps 15 -max-mb 4 -fit split -o roms
+MediaBoy gif cat.gif -codec gbvp3 -quality 60 -letterbox
+MediaBoy video clip.mp4 -fps 24 -auto-detail -fit quality
+MediaBoy video clip.mp4 -codec tvp -raster max -lcd -max-mb 4
+MediaBoy video clip.mp4 -codec tvp-dmg -fps 12.5 -max-mb 4
+MediaBoy video clip.mp4 -codec gbvp3 -fps 15 -max-mb 4 -fit split -o roms
 MediaBoy music *.mp3 -target gb -cover cover.png
-MediaBoy deps -install local                   # fetch GBDK / ffmpeg
+MediaBoy deps -install local                      # fetch GBDK / ffmpeg
 ```
 
 `MediaBoy help <command>` lists a command's options (crop, dithering,
@@ -91,10 +146,18 @@ GUI (including the GBDK Home it saved), or given with `-gbdk DIR`.
 
 On Windows the release ships `MediaBoy.com` next to `MediaBoy.exe`. The
 `.exe` is a GUI program, which a terminal would not wait for; typing
-`MediaBoy …` in `cmd` or PowerShell runs the `.com` (it comes first in
+`MediaBoy ...` in `cmd` or PowerShell runs the `.com` (it comes first in
 `PATHEXT`), a small console program that runs the `.exe`, waits for it and
 passes on its output and exit code. Keep both files in the same folder.
 Built from source, it is `go build -o MediaBoy.com ./cmd/launcher`.
+
+### Video contrast and sharpness
+
+In the Video editor's Image tab, enable **Preview 160x144** to see the scaled
+frame before video compression. Turn it off to edit the crop. Contrast (default
+15) adjusts midtones with a fixed curve. Sharpness (default 55) enhances luma
+edges after scaling. Both controls range from 0 to 100 (0 disables them). The
+CLI options are `-contrast` and `-sharpness`.
 
 ## Building from source
 
@@ -118,6 +181,7 @@ Prebuilt binaries for Windows, Linux and macOS are attached to each
 
 ```
 player/
+  native_probe.asm        TVP CGB player source (rgbds)
   video3.asm              GBVP3 player source (rgbds)
 src/
   main.go                 entry point
@@ -129,10 +193,38 @@ src/
     deps/                 GBDK + ffmpeg auto-download
     gbdk/                 GBDK C/asset export, compiler driver, vendored libs
     music/                music player ROM export (PCM + chiptune)
-    video/                GBVP3 encoder, video import; video3.gbc is the
-                          built player, embedded into the binary
+    video/                TVP (CGB and DMG) and GBVP3 encoders, dmg.asm,
+                          video import, and embedded player binaries
     ui/                   Fyne UI
-    cli/                  command line (MediaBoy <command> …)
+    cli/                  command line (MediaBoy <command> ...)
+```
+
+## TVP: how tile video works
+
+TVP (Tile Video Player) renders standard 8x8 background tiles instead of
+rewriting SCY on every scanline, giving sharp edges on both Game Boy Color and
+original Game Boy:
+
+- **CGB tile cache.** The encoder trains a 272-tile dictionary for the clip and
+  uses the remaining 240 VRAM slots as a dynamic cache updated over GDMA during
+  VBlank and HBlank, with 4-mode tile compression (raw, row dictionary, plane,
+  XOR-plane).
+- **Mid-frame colors and sprites.** Up to 3 raster palette splits rewrite
+  subpalettes mid-frame, two hardware sprites patch the worst remaining tiles,
+  and sub-tile scrolling stabilizes camera pans.
+- **DMG mode.** On original Game Boy, TVP alternates between two 128-tile VRAM
+  pages, keeps a shared tile cache when frames last 4+ LCD refreshes, and
+  compresses tilemap updates with 6-bit row-delta masks.
+- **Audio.** Mono 4-bit CH3 PCM at 9198 Hz with optional dictionary compression.
+
+To rebuild the embedded TVP players with [rgbds](https://rgbds.gbdev.io) 1.0:
+
+```bash
+rgbasm -D V3 -o native3.o player/native_probe.asm
+rgblink -o src/internal/video/native3.bin native3.o
+
+rgbasm -o dmg.o src/internal/video/dmg.asm
+rgblink -o src/internal/video/dmg.bin dmg.o
 ```
 
 ## GBVP3: how video works
@@ -189,12 +281,9 @@ If you liked this and find it useful, you can leave me a donation:
 - USDT Ton: UQD4OjiKEpHUsM2ssZMzC21X3xwkMqRUNOyj66qigxg1Eb6M
 - USDT Trc20: TWJPz26hsh2h55Lm3QHdtgUBWZYLhCTXcm
 
-## Made with Claude
+## Development
 
-MediaBoy is developed with the help of [Claude](https://claude.ai), Anthropic's
-AI assistant, through Claude Code. GBVP3 — the player, the encoder, the audio
-path and the tests that simulate the player — was designed and written with
-Claude.
+MediaBoy is developed partially with the help of AI agents.
 
 ## License
 

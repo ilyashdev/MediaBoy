@@ -45,7 +45,10 @@ func buildTrimmed(ctx context.Context, frames []image.Image, audio []byte, fps f
 	// No start longer than the one whose audio alone fills the ROM can fit;
 	// an unlimited encode of that start tells where the trim falls.
 	banks := BanksFromMB(maxMB)
-	n := sort.Search(len(frames), func(n int) bool { return audioVideoBank(n+1, fps) >= banks-1 })
+	n := len(frames)
+	if len(audio) > 0 {
+		n = sort.Search(n, func(n int) bool { return !videoStartFits(audioVideoBank(n+1, fps), banks) })
+	}
 	if n == 0 {
 		return Result{}, fmt.Errorf("%w (%d MB)", ErrAudioOverflow, maxMB)
 	}

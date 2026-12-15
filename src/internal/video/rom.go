@@ -61,13 +61,17 @@ func cartSize(n int) int {
 }
 
 func fixGBHeader(rom []byte) []byte {
+	return fixCartHeader(rom, 0xC0)
+}
+
+func fixCartHeader(rom []byte, mode byte) []byte {
 	size := cartSize(len(rom))
 	if len(rom) < size {
 		rom = append(rom, bytes.Repeat([]byte{0xFF}, size-len(rom))...)
 	}
 
 	copy(rom[0x104:0x134], nintendoLogo[:])
-	rom[0x143] = 0xC0
+	rom[0x143] = mode
 	rom[0x147] = 0x19
 	code := byte(0)
 	for n := 2 * 0x4000; n < size; n <<= 1 {
@@ -122,11 +126,19 @@ type Result struct {
 	FramesUsed  int
 	FramesTotal int
 	Banks       int
+	Quality     int
 }
 
 func (r Result) Truncated() bool { return r.FramesUsed < r.FramesTotal }
 
-// WriteROM writes rom as dir/name.gbc.
+func ROMExtension(rom []byte) string {
+	if len(rom) > 0x143 && rom[0x143]&128 == 0 {
+		return ".gb"
+	}
+	return ".gbc"
+}
+
+// WriteROM chooses the file extension from the cartridge header.
 func WriteROM(dir, name string, rom []byte) error {
 	if abs, e := filepath.Abs(dir); e == nil {
 		dir = abs
@@ -134,7 +146,7 @@ func WriteROM(dir, name string, rom []byte) error {
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return err
 	}
-	return os.WriteFile(filepath.Join(dir, name+".gbc"), rom, 0644)
+	return os.WriteFile(filepath.Join(dir, name+ROMExtension(rom)), rom, 0644)
 }
 
 // BuildROM encodes 160×144 frames shown at fps, with u8 stereo PCM at
@@ -221,12 +233,31 @@ func buildFit(ctx context.Context, frames []image.Image, audio []byte, fps float
 		}
 		return Result{}, 0, err
 	}
-	return newResult(data, used, len(frames)), e.rate.quality(), nil
+	best, quality := newResult(data, used, len(frames)), e.rate.quality()
+	// An adaptive pass can overspend on early scenes. Retry fixed tolerances
+	// against the same palette cache before accepting a partial export.
+	for retry := min(MaxQuality, quality+max(2, quality/2)); best.Truncated(); retry = min(MaxQuality, retry*2) {
+		res, err := BuildROM(ctx, frames, audio, fps, retry, maxMB, cache, nil)
+		if err != nil {
+			return Result{}, 0, err
+		}
+		if res.FramesUsed > best.FramesUsed {
+			best, quality = res, retry
+		}
+		if retry == MaxQuality {
+			break
+		}
+	}
+	return best, quality, nil
 }
 
 func newResult(data []byte, used, total int) Result {
-	rom := fixGBHeader(append(append([]byte{}, player...), data...))
-	return Result{ROM: rom, Used: len(player) + len(data), FramesUsed: used, FramesTotal: total, Banks: len(rom) / 0x4000}
+	usedBytes := videoBankOffset + len(data)
+	rom := make([]byte, usedBytes, cartSize(usedBytes))
+	copy(rom, player[:videoBankOffset])
+	copy(rom[videoBankOffset:], data)
+	rom = fixGBHeader(rom)
+	return Result{ROM: rom, Used: usedBytes, FramesUsed: used, FramesTotal: total, Banks: len(rom) / 0x4000}
 }
 
 // FitEstimate is what BuildROMFit makes of a clip; the encode is
@@ -264,6 +295,7 @@ type Estimate struct {
 	// frameIdx[i] is the index of that frame in the clip.
 	frameEnds, fieldBs, frameIdx []int
 	videoBank                    int
+	silent                       bool
 	result                       Result
 }
 
@@ -285,7 +317,7 @@ func (e Estimate) ROM(maxMB int) (res Result, ok bool) {
 // everything after it, when it would end past the limit.
 func (e Estimate) FramesFor(maxMB int) int {
 	banks := BanksFromMB(maxMB)
-	if e.videoBank >= banks-1 {
+	if !videoStartFits(e.videoBank, banks) {
 		return -1
 	}
 	for i, end := range e.placeEnds(e.videoBank, banks) {
@@ -315,6 +347,9 @@ func (e Estimate) placeEnds(start, banks int) []int {
 // The video stream does not depend on where it starts (always a bank start),
 // so the estimate's stream positions shift by the audio of each length.
 func (e Estimate) TrimFramesFor(maxMB int) int {
+	if e.silent {
+		return e.FramesFor(maxMB)
+	}
 	banks := BanksFromMB(maxMB)
 	placed := map[int][]int{} // by video start bank
 	for i := range e.frameEnds {
@@ -329,12 +364,31 @@ func (e Estimate) TrimFramesFor(maxMB int) int {
 	return e.Fits8MB
 }
 
+// INIT_PLAYBACK reads one byte. FrameStart treats $FF as a bank transition,
+// so $FF in this byte puts the first header at $100.
+func videoStartFits(bank, banks int) bool {
+	return bank <= 0xff && bank < banks-1
+}
+
 // audioVideoBank is the bank the video starts in after the audio of n frames
-// at fps: the encoder pads it to a chunk per GB frame (+2), 210 to a bank,
+// at fps: 177 chunks in ROM0 and 210 per bank thereafter,
 // skipping the banks MBC1 cannot map.
 func audioVideoBank(n int, fps float64) int {
-	chunks := int(float64(n)/fps*gbFPSConst + 2)
-	perBank := (0x4000 - 1) / gbvp3ChunkBytes
+	chunks := float64(n)/fps*gbFPSConst + 2
+	if chunks > mbc5MaxBanks*audioChunksPerBank {
+		return mbc5MaxBanks
+	}
+	return bankAfterChunks(int(chunks))
+}
+
+const audioChunksPerBank = 0x4000 / gbvp3ChunkBytes
+
+func bankAfterChunks(chunks int) int {
+	if chunks <= rom0AudioChunks {
+		return 1
+	}
+	chunks -= rom0AudioChunks
+	const perBank = audioChunksPerBank
 	bank := 1
 	for left := chunks - perBank; left > 0; left -= perBank {
 		if bank++; mbc1Unmapped(bank) {
@@ -359,7 +413,7 @@ func estimate(ctx context.Context, frames []image.Image, audio []byte, fps float
 	}
 	e := newGBVP3Enc(mbc5MaxBanks)
 	e.cache = cache
-	est := Estimate{Quality: quality}
+	est := Estimate{Quality: quality, silent: len(audio) == 0}
 	e.stop = func() bool { return ctx.Err() != nil }
 	e.onFrame = func(fi int) {
 		est.frameEnds = append(est.frameEnds, e.pos-e.skipped)

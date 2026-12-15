@@ -137,7 +137,7 @@ func TestClipPreview(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		s, lv, st := simulateGBVP3(t, res.ROM[0x4000:])
+		s, lv, st := simulateGBVP3(t, res.ROM)
 		m := measureSim(frames[:res.FramesUsed], clipFPS, s)
 		sec := float64(res.FramesUsed) / clipFPS
 		perSec := float64(st.videoBytes+st.audioBytes) / sec

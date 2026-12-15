@@ -46,7 +46,7 @@ func TileficationN(inp image.Image, n int) ([][]core.Tile, [8]core.Palette) {
 				bl += p.B
 			}
 			n := float64(len(tilePixels[ty][tx]))
-			tileMeans[ty*tileX+tx] = core.RGB{r / n, g / n, bl / n}
+			tileMeans[ty*tileX+tx] = core.RGB{R: r / n, G: g / n, B: bl / n}
 		}
 	}
 
@@ -73,7 +73,7 @@ func TileficationN(inp image.Image, n int) ([][]core.Tile, [8]core.Palette) {
 		var colors []core.RGB
 		switch {
 		case len(bucket) == 0:
-			colors = []core.RGB{{0, 0, 0}, {85, 85, 85}, {170, 170, 170}, {255, 255, 255}}
+			colors = []core.RGB{{R: 0, G: 0, B: 0}, {R: 85, G: 85, B: 85}, {R: 170, G: 170, B: 170}, {R: 255, G: 255, B: 255}}
 		case len(bucket) <= 4:
 			colors = make([]core.RGB, 4)
 			for j := 0; j < 4; j++ {

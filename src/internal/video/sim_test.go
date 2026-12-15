@@ -13,9 +13,21 @@ import (
 // simFrame is one video frame as the player shows it: both fields as indices
 // into the frame's 32 colours, and how many video frames it is held for.
 type simFrame struct {
-	count   int
-	palette [2][gbPaletteLen][3]int // per field, displayed RGB, 8 bits per channel
-	fields  [2][144][160]uint8
+	raster    []rasterWrite
+	splitAt   [8]byte
+	fx        [31]byte
+	native    bool
+	count     int
+	refreshes int
+	palette   [2][gbPaletteLen][3]int // per field, displayed RGB, 8 bits per channel
+	fields    [2][144][160]uint8
+}
+
+func (f simFrame) ticks() int {
+	if f.refreshes > 0 {
+		return f.refreshes
+	}
+	return 2 * f.count
 }
 
 // Cycle model of video3.asm, in M-cycles from the timer wake-up of the
@@ -56,7 +68,7 @@ func applyPatches(t testing.TB, rd func(int) uint8, pos, y, n int, slot *[20]uin
 	return pos
 }
 
-// simulateGBVP3 plays a GBVP3 stream (data starts at ROM 0x4000) the way
+// simulateGBVP3 plays a complete ROM, including embedded audio, the way
 // video3.asm does and returns the frames, the audio levels of every GB frame
 // shown, and stream statistics.
 func simulateGBVP3(t testing.TB, data []byte) ([]simFrame, []uint8, gbvp3SimStats) {
@@ -65,8 +77,8 @@ func simulateGBVP3(t testing.TB, data []byte) ([]simFrame, []uint8, gbvp3SimStat
 	e.buildCombinations()
 	var st gbvp3SimStats
 	rd := func(pos int) uint8 {
-		if i := pos - 0x4000; i >= 0 && i < len(data) {
-			return data[i]
+		if pos >= 0 && pos < len(data) {
+			return data[pos]
 		}
 		t.Fatalf("read outside stream at %#x", pos)
 		return 0
@@ -79,9 +91,9 @@ func simulateGBVP3(t testing.TB, data []byte) ([]simFrame, []uint8, gbvp3SimStat
 		}
 	}
 
-	videoStart := int(rd(0x4000)) * 0x4000
+	videoStart := int(rd(videoBankOffset)) * 0x4000
 	mapped("video start", videoStart)
-	st.audioBytes = videoStart - 0x4001
+	st.audioBytes = videoStart - audioStart
 
 	// Ops of a run's lines come from RunTable in ROM0.
 	op := func(pos int) uint8 {
@@ -94,7 +106,7 @@ func simulateGBVP3(t testing.TB, data []byte) ([]simFrame, []uint8, gbvp3SimStat
 		return rd(pos)
 	}
 	patchN := func(y int, h uint8) int {
-		n := gbvp3MaxPatches - (int(h>>1)-7)/3
+		n := gbvp3MaxPatches - (int(h>>1)-34)/3
 		if n < 0 || n > gbvp3MaxPatches || gbvp3PatchHeader(n) != h {
 			t.Fatalf("line %d: bad op %#x", y, h)
 		}
@@ -139,7 +151,7 @@ func simulateGBVP3(t testing.TB, data []byte) ([]simFrame, []uint8, gbvp3SimStat
 			}
 			if y == 144 {
 				// FieldB: the stream goes on at the same offset past a hole.
-				pos += (mbc1Skip(pos/0x4000, len(data)/0x4000+1) - pos/0x4000) * 0x4000
+				pos += (mbc1Skip(pos/0x4000, len(data)/0x4000) - pos/0x4000) * 0x4000
 			}
 			cycles := 0
 			h := op(pos)
@@ -156,7 +168,47 @@ func simulateGBVP3(t testing.TB, data []byte) ([]simFrame, []uint8, gbvp3SimStat
 					t.Fatalf("line %d: op %#x after a bank switch", y, h)
 				}
 			}
+			returning := h == gbvp3OpReturn
+			if returning {
+				if runReturn < 0 || bank {
+					t.Fatalf("line %d: return outside a run", y)
+				}
+				pos, runReturn = runReturn, -1
+				h = rd(pos)
+				pos++
+				if h < gbvp3OpSpan {
+					t.Fatalf("line %d: illegal return op %d", y, h)
+				}
+			}
 			switch h {
+			case gbvp3OpFill:
+				v := rd(pos)
+				pos++
+				for x := range slots[y] {
+					slots[y][x] = v
+				}
+				cycles = 184
+				if bank {
+					cycles += 17
+				}
+			case 20, 26, 32, 38, 44, 50, 56, 62:
+				width := 3 + (int(h)-20)/3
+				x := int(rd(pos)) - int(gbvp3SlotLow(y))
+				pos++
+				if x < 0 || x+width > 20 {
+					t.Fatalf("line %d: invalid span %d+%d", y, x, width)
+				}
+				for i := range width {
+					slots[y][x+i] = rd(pos)
+					pos++
+				}
+				cycles = 145 + 9*(width-1)/2
+				if bank {
+					cycles += 17
+				}
+				if returning {
+					cycles += 43
+				}
 			case 0:
 				for j := range slots[y] {
 					slots[y][j] = rd(pos)
@@ -179,24 +231,13 @@ func simulateGBVP3(t testing.TB, data []byte) ([]simFrame, []uint8, gbvp3SimStat
 				if bank {
 					cycles = gbvp3CyclesRunBank
 				}
-			case gbvp3OpReturn:
-				if runReturn < 0 || bank {
-					t.Fatalf("line %d: return outside a run", y)
-				}
-				pos, runReturn = runReturn, -1
-				h = rd(pos)
-				pos++
-				n := patchN(y, h)
-				if n > gbvp3MaxPatchesReturn {
-					t.Fatalf("line %d: %d patches after a run", y, n)
-				}
-				st.patchLines[n]++
-				cycles = gbvp3CyclesReturn + gbvp3CyclesPerHit*n
-				pos = applyPatches(t, rd, pos, y, n, &slots[y])
 			default:
 				n := patchN(y, h)
 				st.patchLines[n]++
 				cycles = gbvp3CyclesPatch + gbvp3CyclesPerHit*n
+				if returning {
+					cycles = gbvp3CyclesReturn + gbvp3CyclesPerHit*n
+				}
 				if bank {
 					cycles = gbvp3CyclesBank + gbvp3CyclesPerHit*n
 				}
@@ -231,7 +272,7 @@ func simulateGBVP3(t testing.TB, data []byte) ([]simFrame, []uint8, gbvp3SimStat
 		gbFrames += 2 * f.count
 	}
 	var levels []uint8
-	ap := 0x4001
+	ap := audioStart
 	for fr := 0; fr < gbFrames && ap < videoStart; fr++ {
 		if ap&0x3fff+gbvp3ChunkBytes > 0x4000 {
 			if ap = nextBank(ap); mbc1Unmapped(ap / 0x4000) {
@@ -253,6 +294,9 @@ func simulateGBVP3(t testing.TB, data []byte) ([]simFrame, []uint8, gbvp3SimStat
 			}
 		}
 		levels = append(levels, s[:gbvp3FrameSamples]...)
+		if rd(ap-1) == 0xff {
+			ap = audioStart
+		}
 	}
 	return out, levels, st
 }
@@ -286,7 +330,26 @@ func sourceTimeline(n int, fps float64) []int {
 
 // simPixel is what the eye sees at (x, y): both fields blended.
 func simPixel(f *simFrame, x, y int) [3]int {
+	if v := f.fields[0][y][x]; v >= 32 {
+		return color555(f.fx[19+2*int(v-32):])
+	}
 	a := f.palette[0][f.fields[0][y][x]]
+	if f.raster != nil {
+		id := f.fields[0][y][x]
+		if y >= int(f.splitAt[id/4]) {
+			return f.palette[1][id]
+		}
+		return a
+	}
+	if f.native {
+		if f.raster == nil {
+			return f.palette[0][f.fields[0][y][x]]
+		}
+		return f.palette[min(1, y/64)][f.fields[0][y][x]]
+	}
+	if f.fx != ([31]byte{}) {
+		return f.palette[min(1, y/64)][f.fields[0][y][x]]
+	}
 	b := a
 	if x+gbvp3FieldShift < 160 {
 		b = f.palette[1][f.fields[1][y][x+gbvp3FieldShift]]
@@ -362,8 +425,12 @@ type simQuality struct {
 // ssim8 adds up the SSIM of 8×8 windows of a and b (144×160 luma) and
 // returns the sum and the number of windows.
 func ssim8(a, b *[144][160]float64) (sum float64, n int) {
+	return ssimRows(a, b, 144)
+}
+
+func ssimRows(a, b *[144][160]float64, height int) (sum float64, n int) {
 	const c1, c2 = (0.01 * 255) * (0.01 * 255), (0.03 * 255) * (0.03 * 255)
-	for y := 0; y+8 <= 144; y += 4 {
+	for y := 0; y+8 <= height; y += 4 {
 		for x := 0; x+8 <= 160; x += 4 {
 			var ma, mb, va, vb, cov float64
 			for dy := 0; dy < 8; dy++ {

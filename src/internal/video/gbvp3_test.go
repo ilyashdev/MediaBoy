@@ -19,8 +19,13 @@ func TestPlayerROM(t *testing.T) {
 	if player[0] != 0xC3 || player[3] != 0xC3 {
 		t.Errorf("RunStub and ReturnStub at 0 and 3 must be jp")
 	}
-	if !bytes.Equal(player[6:9], []byte{0xD1, 0x6A, 0x73}) { // pop de; ld l, d; ld [hl], e
-		t.Errorf("Patches must start at 6")
+	for i := 6; i < 33; i += 3 {
+		if player[i] != 0xC3 {
+			t.Fatalf("missing compact line stub at %d", i)
+		}
+	}
+	if !bytes.Equal(player[33:36], []byte{0xD1, 0x6A, 0x73}) { // pop de; ld l, d; ld [hl], e
+		t.Errorf("Patches must start at 33")
 	}
 	for i := gbvp3RunReturn - (gbvp3RunMax - 1); i < gbvp3RunReturn; i++ {
 		if player[i] != gbvp3PatchHeader(0) {
@@ -46,7 +51,7 @@ func TestPlayerROM(t *testing.T) {
 		t.Errorf("the player's NR50 tables do not match gbvp3NR50")
 	}
 	// "jr n" from $FFFD lands at n-1: the ops are (target+1) << 1.
-	if gbvp3OpRun != (0+1)<<1 || gbvp3OpReturn != (3+1)<<1 || gbvp3PatchHeader(gbvp3MaxPatches) != (6+1)<<1 {
+	if gbvp3OpRun != (0+1)<<1 || gbvp3OpReturn != (3+1)<<1 || gbvp3PatchHeader(gbvp3MaxPatches) != (33+1)<<1 {
 		t.Errorf("op codes do not match the stub addresses")
 	}
 }
@@ -171,7 +176,7 @@ func checkROM(t *testing.T, name string, res Result, maxMB int) ([]simFrame, gbv
 	if !bytes.Equal(res.ROM[:0x100], player[:0x100]) {
 		t.Fatalf("%s: the ROM does not start with the player", name)
 	}
-	sim, _, st := simulateGBVP3(t, res.ROM[0x4000:])
+	sim, _, st := simulateGBVP3(t, res.ROM)
 	checkPlayer(t, name, res.ROM, sim)
 	return sim, st
 }

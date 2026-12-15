@@ -6,6 +6,8 @@ import (
 	"image"
 	"math"
 	"slices"
+
+	"MediaBoy/internal/safe"
 )
 
 // GBVP3 is MediaBoy's successor of the GBVideoPlayer2 (GBVP2) stream, played by
@@ -19,11 +21,11 @@ import (
 // its own WRAM slot, so a line is coded against what the same line showed in
 // the previous frame, and the re-basing pass is gone.
 //
-// Stream, from ROM 1:4000:
+// Stream, from FirstVideoBank in ROM0:
 //
 //	byte 0       first video bank
-//	audio        one 78-byte chunk per GB frame (see gbvp3audio.go); a chunk
-//	             never crosses a bank
+//	audio        one 78-byte chunk per GB frame or one looping silence chunk
+//	             (last padding byte $FF); a chunk never crosses a bank
 //	video frames count (0 ends the stream), 32 colours, 288 line ops
 //
 // The count is the number of video frames (2 GB frames each) the frame is
@@ -43,12 +45,14 @@ import (
 // Line op, decoded during the previous scanline:
 //
 //	$00          raw: 20 SCY values follow
-//	$01          next bank, then any op but raw from $4000 (no time for raw)
-//	patch n      ((9-n)*3+7)<<1, then n pairs (SCY value, slot address low)
+//	$01          next bank, then a non-raw op from $4000 (span <= 13)
+//	$0E          fill: one SCY value for all 20 strips
+//	span n       20+3*(n-3), then slot address low and n SCYs, odd n=3..17
+//	patch n      ((9-n)*3+34)<<1, then n pairs (SCY value, slot address low)
 //	run k        2, then a word: gbvp3RunReturn-(k-1). This line and the next
 //	             k-1 are unchanged: the player reads their ops from a table in
 //	             ROM0 that ends with a return to the stream, whose next op is
-//	             the following line's, a patch op with at most 7 patches.
+//	             the following line's, a patch or span of at most 7 strips.
 //
 // The SCY value for combination c on line y is c - y%144. Line y's slot is at
 // page $C0+y/12, offset y%12*20; every slot starts as zeros.
@@ -64,13 +68,20 @@ const (
 	gbvp3PaletteSame = 0x80
 
 	gbvp3OpRun   = 2
+	gbvp3OpFill  = 14
+	gbvp3OpSpan  = 20
 	gbvp3RunSize = 3
 	// gbvp3MinRun is the shortest run worth its 3 bytes.
 	gbvp3MinRun = 4
 	// gbvp3RunMax is the longest run: RunTable holds 142 "no change" ops.
 	gbvp3RunMax = 143
 	// gbvp3RunReturn is RunReturn in video3.sym.
-	gbvp3RunReturn = 0x03AB
+	gbvp3RunReturn = 0x03AF
+	// FirstVideoBank and AudioStart in video3.asm. The last ROM0 chunk
+	// ends at $3FFF. The next pop reads bank 1 without a mapper write.
+	rom0AudioChunks = 177
+	audioStart      = 0x4000 - rom0AudioChunks*gbvp3ChunkBytes
+	videoBankOffset = audioStart - 1
 )
 
 // mbc1Unmapped tells whether MBC1 cannot map bank at $4000.
@@ -88,7 +99,7 @@ func mbc1Skip(bank, limit int) int {
 
 func gbvp3SlotLow(y int) uint8 { return uint8(y % gbvp3LinesPerPage * 20) }
 
-func gbvp3PatchHeader(n int) uint8 { return uint8(((gbvp3MaxPatches-n)*3 + 7) << 1) }
+func gbvp3PatchHeader(n int) uint8 { return uint8(((gbvp3MaxPatches-n)*3 + 34) << 1) }
 
 // gbvp3Snap maps an 8-bit channel to the nearest colour the CGB can show
 // (5 bits, expanded as v<<3 | v>>2).
@@ -119,18 +130,65 @@ type gbvp3Change struct {
 
 // gbvp3Line is what one line needs: raw, or n patches.
 type gbvp3Line struct {
-	raw bool
-	n   int
-	ch  [20]gbvp3Change // the n changes, biggest gain first
+	span, start int // 0: ordinary op, 1: fill, 3..17: consecutive values
+	raw         bool
+	n           int
+	ch          [20]gbvp3Change // the n changes, biggest gain first
 }
 
 func (l *gbvp3Line) same() bool { return !l.raw && l.n == 0 }
 
 func (l *gbvp3Line) size() int {
+	if l.span == 1 {
+		return 2
+	}
+	if l.span > 1 {
+		return 2 + l.span
+	}
 	if l.raw {
 		return gbvp3RawSize
 	}
 	return 1 + 2*l.n
+}
+
+// compact changes only the representation. A raw line updates even strips
+// below the tolerance, whereas a patch must preserve gaps between changes.
+func (l *gbvp3Line) compact(cur [20]uint8, tiles []tileBest) {
+	l.span = 0
+	if l.n == 0 {
+		return
+	}
+	lo, hi := 20, -1
+	if l.raw {
+		for x := range cur {
+			if cur[x] != tiles[x].comb {
+				lo = min(lo, x)
+				hi = x
+			}
+			cur[x] = tiles[x].comb
+		}
+	} else {
+		for _, c := range l.ch[:l.n] {
+			lo = min(lo, c.col)
+			hi = max(hi, c.col)
+			cur[c.col] = tiles[c.col].comb
+		}
+	}
+	solid := true
+	for _, v := range cur[1:] {
+		if v != cur[0] {
+			solid = false
+			break
+		}
+	}
+	if solid {
+		l.span = 1
+		return
+	}
+	width := (hi - lo + 1) | 1
+	if width >= 3 && width <= 17 && width+2 < l.size() {
+		l.start, l.span = min(lo, 20-width), width
+	}
 }
 
 // limit keeps the max biggest changes as patches.
@@ -274,10 +332,7 @@ type gbvp3enc struct {
 	// lines holds the combination every line slot shows now.
 	lines [gbvp3Lines][20]uint8
 	ops   [gbvp3Lines]gbvp3Line
-	// dither is how much of field A's error field B makes up for (0: none).
-	dither float64
-	target [3][]uint8 // field B's aim, see fieldB
-	rate   *gbvp3Fit  // nil: fixed quality
+	rate  *gbvp3Fit // nil: fixed quality
 
 	// skipped is how far the MBC1 skips moved the stream, fieldB where the
 	// last frame's field B starts without them.
@@ -339,57 +394,121 @@ func (e *gbvp3enc) decide(r, g, b []uint8, rp *roundedPalette, tiles []tileBest,
 		}
 		slices.SortStableFunc(l.ch[:l.n], func(a, b gbvp3Change) int { return int(b.gain) - int(a.gain) })
 		l.raw = l.n > gbvp3MaxPatches
+		l.compact(e.lines[y], tiles[y*20:y*20+20])
 	}
 }
 
-// fieldB decides field B (lines 144-287) once field A's ops are known. The
-// eye blends the two fields, which alternate at 60 Hz, so with dither field
-// B aims at the source plus that share of what field A gets wrong: more
-// shades, more 30 Hz flicker. (Measured at 0.5: SSIM +0.010-0.015, flicker
-// +35 %. A palette of field B's own on top added only +0.001-0.007.)
-// tiles holds field A's best combinations; field B's are written into it.
-func (e *gbvp3enc) fieldB(r, g, b []uint8, rp *roundedPalette, tiles []tileBest, q float64) {
-	if e.dither == 0 {
-		e.decide(r, g, b, rp, tiles, q, 144, gbvp3Lines)
-		return
+// refineB searches for a better reconstruction of the blended image without
+// increasing the sum of absolute differences between fields on each strip.
+// It only touches strips for which we already pay to send a new combination.
+func (e *gbvp3enc) refineB(r, g, b []uint8, rp *roundedPalette, tiles []tileBest) {
+	var wg safe.Group
+	chunk := (144 + e.workers - 1) / e.workers
+	for lo := 0; lo < 144; lo += chunk {
+		wg.Go(func() {
+			var err, flicker pixelDists
+			for y := lo; y < min(144, lo+chunk); y++ {
+				l := &e.ops[y+144]
+				if l.same() || l.span == 1 {
+					continue
+				}
+				a := e.lines[y]
+				e.ops[y].apply(&a, tiles[y*20:y*20+20])
+				row := tiles[(y+144)*20 : (y+145)*20]
+				for j := range 20 {
+					if !l.raw && !l.changes(j) {
+						continue
+					}
+					idx := (y+144)*160 + j*8
+					if e.fixedBlack && allBlack(r[idx:idx+8], g[idx:idx+8], b[idx:idx+8]) {
+						continue
+					}
+					for x := range 8 {
+						ax := max(0, j*8+x-gbvp3FieldShift)
+						ca := rp[e.combos[int(a[ax/8])*8+ax%8]]
+						i := idx + x
+						for k, cb := range rp {
+							dr := ca[0] + cb[0] - 2*int(r[i])
+							dg := ca[1] + cb[1] - 2*int(g[i])
+							db := ca[2] + cb[2] - 2*int(b[i])
+							dy := dr + 2*dg + db
+							err[x][k] = uint32(dr*dr + dg*dg + db*db + dy*dy)
+							flicker[x][k] = uint32(abs8(ca[0]-cb[0]) + abs8(ca[1]-cb[1]) + abs8(ca[2]-cb[2]))
+						}
+					}
+					base := int(row[j].comb)
+					best := e.scoreForCombination(&err, base)
+					limit := e.scoreForCombination(&flicker, base)
+					if limit == 0 {
+						continue
+					}
+					for k := range 256 {
+						if v := e.scoreForCombination(&err, k); v < best && e.scoreForCombination(&flicker, k) <= limit {
+							best, row[j].comb = v, uint8(k)
+						}
+					}
+				}
+				// Refinement may select exactly what WRAM already holds.
+				// Drop those writes, preserving the gain order for bank switches.
+				cur := e.lines[y+144]
+				if !l.raw {
+					n := 0
+					for _, c := range l.ch[:l.n] {
+						if cur[c.col] != row[c.col].comb {
+							l.ch[n] = c
+							n++
+						}
+					}
+					l.n = n
+				}
+				l.compact(cur, row)
+			}
+		})
 	}
-	if e.target[0] == nil {
-		e.target = [3][]uint8{make([]uint8, gbPixels), make([]uint8, gbPixels), make([]uint8, gbPixels)}
+	wg.Wait()
+}
+
+func (l *gbvp3Line) changes(j int) bool {
+	for _, c := range l.ch[:l.n] {
+		if c.col == j {
+			return true
+		}
 	}
-	tr, tg, tb := e.target[0], e.target[1], e.target[2]
-	copy(tr, r)
-	copy(tg, g)
-	copy(tb, b)
-	// Field B pixel x pairs on screen with field A pixel x-gbvp3FieldShift.
-	for y := 0; y < 144; y++ {
-		l := &e.ops[y]
-		comb := e.lines[y]
+	return false
+}
+
+func (l *gbvp3Line) apply(cur *[20]uint8, row []tileBest) {
+	if l.raw {
+		for j := range cur {
+			cur[j] = row[j].comb
+		}
+	} else {
 		for _, c := range l.ch[:l.n] {
-			comb[c.col] = tiles[y*20+c.col].comb
-		}
-		if l.raw {
-			for j := range comb {
-				comb[j] = tiles[y*20+j].comb
-			}
-		}
-		for x := gbvp3FieldShift; x < 160; x++ {
-			ax := x - gbvp3FieldShift
-			a := rp[e.combos[int(comb[ax/8])*8+ax%8]]
-			i := gbScreenSize + y*160 + x
-			for ch, t := range [3][]uint8{tr, tg, tb} {
-				v := float64(t[i])
-				t[i] = uint8(max(0, min(255, math.Round(v+e.dither*(v-float64(a[ch]))))))
-			}
+			cur[c.col] = row[c.col].comb
 		}
 	}
-	copy(tiles[144*20:], e.bestTiles(tr, tg, tb, 0, rp)[144*20:])
-	e.decide(tr, tg, tb, rp, tiles, q, 144, gbvp3Lines)
 }
 
 // writeOp writes line y's op and updates its slot.
 func (e *gbvp3enc) writeOp(y int, l *gbvp3Line, tiles []tileBest) {
 	ly := uint8(y % 144)
 	cur := &e.lines[y]
+	if l.span != 0 {
+		l.apply(cur, tiles[y*20:y*20+20])
+		if l.span == 1 {
+			e.output[e.pos], e.output[e.pos+1] = gbvp3OpFill, cur[0]-ly
+			e.pos += 2
+			return
+		}
+		e.output[e.pos] = uint8(gbvp3OpSpan + 3*(l.span-3))
+		e.output[e.pos+1] = gbvp3SlotLow(y) + uint8(l.start)
+		e.pos += 2
+		for _, v := range cur[l.start : l.start+l.span] {
+			e.output[e.pos] = v - ly
+			e.pos++
+		}
+		return
+	}
 	if l.raw {
 		e.output[e.pos] = 0
 		e.pos++
@@ -420,7 +539,10 @@ func (e *gbvp3enc) fit(size, y int, raw bool, first *gbvp3Line) {
 	if room := e.room(); room < need || (room < 2*(gbvp3RawSize+2) && !raw) {
 		e.output[e.pos] = 1
 		e.nextBank()
-		first.limit(gbvp3MaxPatches)
+		if first.span == 0 || first.span > 13 {
+			first.span = 0
+			first.limit(gbvp3MaxPatches)
+		}
 	}
 }
 
@@ -445,7 +567,7 @@ func (e *gbvp3enc) runLength(y int) int {
 	for k < gbvp3RunMax && y+k <= last && e.ops[y+k].same() {
 		k++
 	}
-	if a := &e.ops[y+k]; a.raw || a.n > gbvp3MaxPatchesReturn {
+	if a := &e.ops[y+k]; a.raw || a.n > gbvp3MaxPatchesReturn || a.span == 1 || a.span > 7 {
 		k--
 	}
 	if k < gbvp3MinRun {
@@ -479,7 +601,7 @@ func (e *gbvp3enc) encodeFrame(tiles []tileBest, palette []encColor, paletteSame
 		e.encodeFrame(tiles, palette, paletteSame, count-gbvp3MaxCount)
 		count, paletteSame = gbvp3MaxCount, true
 		for y := range e.ops {
-			e.ops[y].n, e.ops[y].raw = 0, false
+			e.ops[y].n, e.ops[y].raw, e.ops[y].span = 0, false, 0
 		}
 	}
 	if (e.pos/0x4000)&0xFF == 0xFF {
@@ -523,6 +645,9 @@ func (e *gbvp3enc) encodeFrame(tiles []tileBest, palette []encColor, paletteSame
 
 // loadFrame fills the first field of r, g, b with img (160×144).
 func loadFrame(img image.Image, r, g, b []uint8) {
+	if hold, ok := img.(gifHold); ok {
+		img = hold.Image
+	}
 	bd := img.Bounds()
 	if rgba, ok := img.(*image.RGBA); ok {
 		for y := 0; y < 144; y++ {
@@ -563,7 +688,13 @@ func hasBars(frames []image.Image) bool {
 	}
 	n := rows
 	r, g, b := make([]uint8, gbPixels), make([]uint8, gbPixels), make([]uint8, gbPixels)
+	var previous *image.RGBA
 	for _, f := range frames {
+		rgba, _ := f.(*image.RGBA)
+		if rgba != nil && rgba == previous {
+			continue
+		}
+		previous = rgba
 		loadFrame(f, r, g, b)
 		for i := range black {
 			if black[i] && !allBlack(r[i*8:i*8+8], g[i*8:i*8+8], b[i*8:i*8+8]) {
@@ -608,39 +739,59 @@ func tilesScore(tiles []tileBest) (s uint64) {
 
 // Encode writes the audio and as many frames as fit into maxBanks.
 func (e *gbvp3enc) Encode(sourceFPS float64, quality int, audio []byte, frames []image.Image, progress func(done, total int)) (data []byte, framesUsed int, err error) {
+	if sourceFPS <= 0 || math.IsNaN(sourceFPS) || math.IsInf(sourceFPS, 0) {
+		return nil, 0, fmt.Errorf("invalid frame rate %g", sourceFPS)
+	}
+	pcmChunks := (len(audio)/2 + gbvp3FrameSamples - 1) / gbvp3FrameSamples
+	if !videoStartFits(audioVideoBank(1, sourceFPS), e.maxBanks) ||
+		(len(audio) != 0 && !videoStartFits(audioVideoBank(len(frames), sourceFPS), e.maxBanks)) ||
+		!videoStartFits(bankAfterChunks(pcmChunks), e.maxBanks) {
+		return nil, 0, ErrAudioOverflow
+	}
 	// The player reads a chunk every GB frame whatever the audio length, so
 	// pad with silence to the length of the clip.
 	chunks := gbvp3Audio(audio)
 	need := int(float64(len(frames))/sourceFPS*gbFPSConst+2) * gbvp3ChunkBytes
-	for len(chunks) < need {
-		chunks = append(chunks, gbvp3Silence)
+	var silence [gbvp3ChunkBytes]byte
+	for i := range silence {
+		silence[i] = gbvp3Silence
 	}
-	e.pos = 0x4001
-	for off := 0; off < len(chunks); off += gbvp3ChunkBytes {
+	if len(audio) == 0 {
+		// The last byte contains only padding. $FF is impossible in normal
+		// 15-level audio and tells UnpackPCM3 to rewind to the first chunk.
+		silence[gbvp3ChunkBytes-1] = 0xff
+		need = gbvp3ChunkBytes
+	}
+	e.pos = audioStart
+	for off := 0; off < max(len(chunks), need); off += gbvp3ChunkBytes {
 		if e.pos&0x3fff+gbvp3ChunkBytes > 0x4000 {
 			e.nextBank()
 			if mbc1Unmapped(e.pos / 0x4000) {
 				e.nextBank()
 			}
 		}
-		if e.pos/0x4000 >= e.maxBanks-1 {
-			return nil, 0, fmt.Errorf("%w (%d MB); raise Max ROM or trim the clip", ErrAudioOverflow, e.maxBanks/64)
+		chunk := silence[:]
+		if off < len(chunks) {
+			chunk = chunks[off : off+gbvp3ChunkBytes]
 		}
-		copy(e.output[e.pos:], chunks[off:off+gbvp3ChunkBytes])
+		copy(e.output[e.pos:], chunk)
 		e.pos += gbvp3ChunkBytes
 	}
-	e.nextBank()
+	if e.pos&0x3fff != 0 {
+		e.nextBank()
+	}
 	if mbc1Unmapped(e.pos / 0x4000) {
 		e.nextBank()
 	}
-	e.output[0x4000] = uint8(e.pos / 0x4000)
-	if e.pos/0x4000 >= e.maxBanks-1 {
-		return nil, 0, fmt.Errorf("%w (%d MB); raise Max ROM or trim the clip", ErrAudioOverflow, e.maxBanks/64)
-	}
+	e.output[videoBankOffset] = uint8(e.pos / 0x4000)
 
 	e.fixedBlack = hasBars(frames)
 	frameMultiplier := gbFPSConst / 2 / sourceFPS
 	fpsTracking := 0.0
+	// A nonempty clip shorter than one display pair must still show a frame.
+	if float64(len(frames))*frameMultiplier < 1 {
+		fpsTracking = 1
+	}
 	r := make([]uint8, gbPixels)
 	g := make([]uint8, gbPixels)
 	b := make([]uint8, gbPixels)
@@ -648,10 +799,11 @@ func (e *gbvp3enc) Encode(sourceFPS float64, quality int, audio []byte, frames [
 	// instead of encoded only when it is close to what is on screen, so slow
 	// changes cannot drift away unnoticed.
 	last := make([]uint8, gbScreenSize*3)
+	var lastRGBA *image.RGBA
 	fitted := make([]encColor, gbPaletteLen) // the k-means chain
 	shown := make([]encColor, gbPaletteLen)  // the colours on screen
 	newTiles := make([]tileBest, 288*20)
-	frameTiles := make([]tileBest, 288*20) // field A at its palette, field B at its own
+	frameTiles := make([]tileBest, 288*20) // scratch for refinement at the chosen palette
 	encoded := 0
 
 	for fi := 0; ; fi++ {
@@ -670,22 +822,31 @@ func (e *gbvp3enc) Encode(sourceFPS float64, quality int, audio []byte, frames [
 			continue
 		}
 		fpsTracking -= float64(frameLength)
-
-		loadFrame(frames[fi], r, g, b)
-		var diff int64
-		for i := 0; i < gbScreenSize; i++ {
-			diff += int64(abs8(int(r[i])-int(last[i*3]))) +
-				int64(abs8(int(g[i])-int(last[i*3+1]))) +
-				int64(abs8(int(b[i])-int(last[i*3+2])))
+		if hold, ok := frames[fi].(gifHold); ok {
+			frameLength = hold.count
 		}
-		if encoded != 0 && diff < gbDiffThresh &&
-			int(e.output[e.frameCountPos]&^gbvp3PaletteSame)+frameLength <= gbvp3MaxCount {
+
+		// Repeated frames can reuse the same RGBA, so skip the pixel scan
+		// when the current header can accommodate another repeat.
+		rgba, _ := frames[fi].(*image.RGBA)
+		canHold := encoded != 0 && int(e.output[e.frameCountPos]&^gbvp3PaletteSame)+frameLength <= gbvp3MaxCount
+		var diff int64
+		if !canHold || rgba == nil || rgba != lastRGBA {
+			loadFrame(frames[fi], r, g, b)
+			for i := 0; canHold && i < gbScreenSize && diff < gbDiffThresh; i++ {
+				diff += int64(abs8(int(r[i])-int(last[i*3]))) +
+					int64(abs8(int(g[i])-int(last[i*3+1]))) +
+					int64(abs8(int(b[i])-int(last[i*3+2])))
+			}
+		}
+		if canHold && diff < gbDiffThresh {
 			e.output[e.frameCountPos] += uint8(frameLength)
 			if e.rate != nil {
 				e.rate.step(fi, frameLength, e.rate.q, e.pos, (len(frames)-fi-1)*gbvp3MinFrameBytes)
 			}
 			continue
 		}
+		lastRGBA = rgba
 		for i := 0; i < gbScreenSize; i++ {
 			last[i*3], last[i*3+1], last[i*3+2] = r[i], g[i], b[i]
 		}
@@ -732,8 +893,8 @@ func (e *gbvp3enc) Encode(sourceFPS float64, quality int, audio []byte, frames [
 				palette, tiles, paletteSame, rp = shown, old, true, oldRP
 			}
 			copy(frameTiles, tiles)
-			e.decide(r, g, b, &rp, frameTiles, q, 0, 144)
-			e.fieldB(r, g, b, &rp, frameTiles, q)
+			e.decide(r, g, b, &rp, frameTiles, q, 0, gbvp3Lines)
+			e.refineB(r, g, b, &rp, frameTiles)
 		}
 		decide()
 		if f := e.rate; f != nil {

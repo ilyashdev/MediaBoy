@@ -63,6 +63,47 @@ const (
 	DitheringAtkinson
 )
 
+type VideoCodec int
+
+const (
+	CodecTVP    VideoCodec = iota // Tile Video Player (GBC)
+	CodecTVPDMG                   // Tile Video Player (Game Boy, 4 shades)
+	CodecGBVP3                    // GBVP3 (Legacy CGB)
+)
+
+func (c VideoCodec) String() string {
+	switch c {
+	case CodecTVPDMG:
+		return "TVP DMG (Game Boy, 4 shades)"
+	case CodecGBVP3:
+		return "GBVP3 (Legacy GBC)"
+	default:
+		return "TVP (Tile Video Player, GBC)"
+	}
+}
+
+func (c VideoCodec) IsTVP() bool { return c == CodecTVP || c == CodecTVPDMG }
+func (c VideoCodec) IsDMG() bool { return c == CodecTVPDMG }
+
+type RasterMode int
+
+const (
+	RasterAuto RasterMode = iota // dynamic mid-frame palette splits
+	RasterOff                    // no mid-frame palette splits
+	RasterMax                    // aggressive mid-frame palette splits
+)
+
+func (m RasterMode) String() string {
+	switch m {
+	case RasterOff:
+		return "Off"
+	case RasterMax:
+		return "Max"
+	default:
+		return "Auto"
+	}
+}
+
 type MusicCodec int
 
 const (
@@ -156,9 +197,19 @@ type ConvertConfig struct {
 	GBDKHome  string
 	OutputDir string
 
-	Quality     int
-	PCMRate     int
-	MusicTarget MusicTarget
+	Quality         int
+	VideoAutoDetail bool
+	VideoContrast   int
+	VideoSharpness  int
+	VideoCodec      VideoCodec
+	TVPLCD          bool
+	TVPOrdered      bool
+	TVPNearPalette  bool
+	TVPNearAudio    bool
+	TVPRaster       RasterMode
+	MuteVideo       bool
+	PCMRate         int
+	MusicTarget     MusicTarget
 	// MusicUncompressed stores PCM as a byte per sample instead of DPCM.
 	MusicUncompressed bool
 	MaxMusicMB        int // 0: 8 MB
@@ -193,6 +244,8 @@ func DefaultConfig() ConvertConfig {
 		GBDKHome:          defaultGBDKHome(),
 		OutputDir:         "out",
 		Quality:           4,
+		VideoContrast:     15,
+		VideoSharpness:    55,
 		PCMRate:           4096,
 		MaxVideoMB:        8,
 		HiColor:           true,

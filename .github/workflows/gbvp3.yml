@@ -1,0 +1,59 @@
+name: GBVP3
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  player:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: src/go.mod
+          cache-dependency-path: src/go.sum
+      - name: Rebuild and compare the embedded player
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'rgbds'
+          $zip = "$dir.zip"
+          Invoke-WebRequest https://github.com/gbdev/rgbds/releases/download/v1.0.0/rgbds-win64.zip -OutFile $zip
+          if ((Get-FileHash $zip).Hash -ne 'b19b79dcbb762f58c3d55ccda4e45c943e60be40de060a537c7d0a59c552f7fa') {
+            throw 'RGBDS archive checksum mismatch'
+          }
+          Expand-Archive $zip -DestinationPath $dir
+          & "$dir/rgbasm.exe" -o "$dir/video3.o" player/video3.asm
+          if ($LASTEXITCODE) { throw 'rgbasm failed' }
+          & "$dir/rgblink.exe" -o "$dir/video3.gbc" "$dir/video3.o"
+          if ($LASTEXITCODE) { throw 'rgblink failed' }
+          if ((Get-FileHash "$dir/video3.gbc").Hash -ne (Get-FileHash src/internal/video/video3.gbc).Hash) {
+            throw 'Rebuild src/internal/video/video3.gbc from player/video3.asm with RGBDS 1.0.0'
+          }
+          & "$dir/rgbasm.exe" -o "$dir/native.o" player/native_probe.asm
+          if ($LASTEXITCODE) { throw 'rgbasm native failed' }
+          & "$dir/rgblink.exe" -o "$dir/native.bin" "$dir/native.o"
+          if ($LASTEXITCODE) { throw 'rgblink native failed' }
+          if ((Get-FileHash "$dir/native.bin").Hash -ne (Get-FileHash src/internal/video/native.bin).Hash) {
+            throw 'Rebuild src/internal/video/native.bin from player/native_probe.asm with RGBDS 1.0.0'
+          }
+          & "$dir/rgbasm.exe" -D V3 -o "$dir/native3.o" player/native_probe.asm
+          if ($LASTEXITCODE) { throw 'rgbasm native3 failed' }
+          & "$dir/rgblink.exe" -o "$dir/native3.bin" "$dir/native3.o"
+          if ($LASTEXITCODE) { throw 'rgblink native3 failed' }
+          if ((Get-FileHash "$dir/native3.bin").Hash -ne (Get-FileHash src/internal/video/native3.bin).Hash) {
+            throw 'Rebuild src/internal/video/native3.bin from player/native_probe.asm (-D V3) with RGBDS 1.0.0'
+          }
+          & "$dir/rgbasm.exe" -o "$dir/dmg.o" src/internal/video/dmg.asm
+          if ($LASTEXITCODE) { throw 'rgbasm dmg failed' }
+          & "$dir/rgblink.exe" -o "$dir/dmg.bin" "$dir/dmg.o"
+          if ($LASTEXITCODE) { throw 'rgblink dmg failed' }
+          if ((Get-FileHash "$dir/dmg.bin").Hash -ne (Get-FileHash src/internal/video/dmg.bin).Hash) {
+            throw 'Rebuild src/internal/video/dmg.bin from src/internal/video/dmg.asm with RGBDS 1.0.0'
+          }
+      - name: Test the encoder and player
+        working-directory: src
+        run: go test -count=1 ./internal/core ./internal/imaging ./internal/video ./internal/cli

@@ -113,11 +113,20 @@ type section struct {
 }
 
 func newSection(title string, body fyne.CanvasObject) *section {
+	return newSectionKey("", title, body)
+}
+
+func newSectionKey(scope, title string, body fyne.CanvasObject) *section {
 	sec := &section{title: title, body: body, expanded: true, enabled: true}
 	if app := fyne.CurrentApp(); app != nil {
 		sec.prefs = app.Preferences()
 		sec.prefKey = "section." + title
-		sec.expanded = sec.prefs.BoolWithFallback(sec.prefKey, true)
+		if scope != "" {
+			sec.prefKey = "section." + scope + "." + title
+			sec.expanded = sec.prefs.BoolWithFallback(sec.prefKey, sec.prefs.BoolWithFallback("section."+title, true))
+		} else {
+			sec.expanded = sec.prefs.BoolWithFallback(sec.prefKey, true)
+		}
 	}
 	sec.header = widget.NewButton(title, sec.toggle)
 	sec.header.Alignment = widget.ButtonAlignLeading

@@ -25,7 +25,8 @@ var (
 	ditherWords   = []string{"none", "bayer", "floyd-steinberg", "atkinson"} // core.Dithering*
 	scalingWords  = []string{"median", "bilinear", "nearest"}                // core.Scaling*
 	videoFitWords = []string{"trim", "quality", "split"}
-	musicFitWords = []string{"trim", "rate", "split"} // music.Overflow*
+	rasterWords   = []string{"auto", "off", "max"} // core.Raster*
+	musicFitWords = []string{"trim", "rate", "split"}
 )
 
 const (
@@ -163,27 +164,32 @@ func compiled(res gbdk.CompileResult) error {
 
 // clipOpts are the options of the gif and video commands.
 type clipOpts struct {
-	crop      cropFlag
-	letterbox bool
-	scaling   *choice
-	quality   int
-	maxMB     int
+	contrast, sharpness int
+	crop                cropFlag
+	letterbox           bool
+	scaling             *choice
+	quality             int
+	maxMB               int
 }
 
-func (co *clipOpts) register(fs *flag.FlagSet) {
+func (co *clipOpts) register(fs *flag.FlagSet, defaultScaling core.ScalingType) {
 	def := core.DefaultConfig()
 	fs.Var(&co.crop, "crop", "crop `X,Y,W,H` in source pixels (default: centred, the screen's shape)")
 	fs.BoolVar(&co.letterbox, "letterbox", false, "fit the whole frame (or crop) on screen with black bars")
-	co.scaling = newChoice(scalingWords[def.Scaling], scalingWords...)
+	co.scaling = newChoice(scalingWords[defaultScaling], scalingWords...)
 	fs.Var(co.scaling, "scaling", "downscaling `method`: "+strings.Join(scalingWords, ", "))
 	fs.IntVar(&co.quality, "quality", video.PercentFromQuality(def.Quality),
 		fmt.Sprintf("quality in percent, %d–100", video.MinPercent))
 	fs.IntVar(&co.maxMB, "max-mb", def.MaxVideoMB, "maximum ROM size in MB, 1–8")
 }
 
-// config is the editor's configuration for a clip: no picture filters.
+// The still-image filters are separate from the video detail controls.
 func (co *clipOpts) config(o *common, fallback string) (core.ConvertConfig, error) {
 	cfg := o.config(fallback)
+	if co.contrast < 0 || co.contrast > 100 || co.sharpness < 0 || co.sharpness > 100 {
+		return cfg, usagef("-contrast and -sharpness must be between 0 and 100")
+	}
+	cfg.VideoContrast, cfg.VideoSharpness = co.contrast, co.sharpness
 	if co.quality < video.MinPercent || co.quality > 100 {
 		return cfg, usagef("-quality must be between %d and 100", video.MinPercent)
 	}
@@ -203,16 +209,88 @@ func (co *clipOpts) config(o *common, fallback string) (core.ConvertConfig, erro
 	return cfg, nil
 }
 
+type codecOpts struct {
+	codec   string
+	raster  *choice
+	lcd     bool
+	ordered bool
+	nearPal bool
+	nearAud bool
+	fit     *choice
+}
+
+func (c *codecOpts) register(fs *flag.FlagSet, withAudio bool) {
+	fs.StringVar(&c.codec, "codec", "tvp", "video engine: tvp (Tile Video Player, GBC, default), tvp-dmg or dmg (Game Boy, 4 shades, up to 19.9 fps), gbvp3 (legacy GBC)")
+	c.raster = newChoice("auto", rasterWords...)
+	fs.Var(c.raster, "raster", "TVP (GBC): extra mid-frame colors: auto (when space allows), off (smaller ROM, fewer colors), max (best color, larger ROM)")
+	fs.BoolVar(&c.lcd, "lcd", false, "TVP: adjust colors for a real GBC LCD (or lift dark midtones on DMG); leave off for standard emulators")
+	fs.BoolVar(&c.ordered, "ordered", false, "TVP (GBC): add subtle dithering on smooth gradients to reduce banding (slightly softer detail)")
+	fs.BoolVar(&c.nearPal, "near-palette", false, "TVP (GBC): reuse nearly identical colors between frames to save ROM space")
+	if withAudio {
+		fs.BoolVar(&c.nearAud, "near-audio", false, "TVP (GBC): allow small 1-step audio rounding to save ROM space (slightly more hiss)")
+	}
+	c.fit = newChoice(videoFitWords[videoFitTrim], videoFitWords...)
+	fitHelp := "`mode` when the clip does not fit -max-mb: trim (shorten it), quality (lower the quality until it fits)"
+	if withAudio {
+		fitHelp += ", split (several ROMs: name_part1, name_part2…)"
+	}
+	fs.Var(c.fit, "fit", fitHelp)
+}
+
+func (c *codecOpts) apply(cfg *core.ConvertConfig, allowSplit, mute bool) (int, error) {
+	switch strings.ToLower(c.codec) {
+	case "tvp", "native", "native3":
+		cfg.VideoCodec = core.CodecTVP
+	case "tvp-dmg", "dmg":
+		cfg.VideoCodec = core.CodecTVPDMG
+	case "gbvp3":
+		cfg.VideoCodec = core.CodecGBVP3
+	default:
+		return 0, usagef("-codec must be tvp, tvp-dmg (dmg), or gbvp3")
+	}
+	if !cfg.VideoCodec.IsTVP() && c.lcd {
+		return 0, usagef("-lcd requires -codec tvp or tvp-dmg")
+	}
+	if cfg.VideoCodec != core.CodecTVP && (c.ordered || c.nearPal || c.nearAud || c.raster.index() != int(core.RasterAuto)) {
+		return 0, usagef("-ordered, -raster, -near-palette and -near-audio require -codec tvp")
+	}
+	if c.nearAud && mute {
+		return 0, usagef("-near-audio conflicts with -mute")
+	}
+	fitIdx := c.fit.index()
+	if fitIdx == videoFitSplit && (!allowSplit || cfg.VideoCodec.IsTVP()) {
+		if !allowSplit {
+			return 0, usagef("gif does not support -fit split")
+		}
+		return 0, usagef("TVP does not support -fit split")
+	}
+	if cfg.VideoCodec.IsDMG() && fitIdx != videoFitTrim {
+		return 0, usagef("tvp-dmg supports -fit trim only")
+	}
+	cfg.TVPLCD = c.lcd
+	cfg.TVPOrdered = c.ordered
+	cfg.TVPNearPalette = c.nearPal
+	cfg.TVPNearAudio = c.nearAud
+	cfg.TVPRaster = core.RasterMode(c.raster.index())
+	return fitIdx, nil
+}
+
 func setupGIF(fs *flag.FlagSet, o *common) func(context.Context, []string) error {
 	o.register(fs, false)
 	var co clipOpts
-	co.register(fs)
+	co.register(fs, core.ScalingBilinear)
+	var tvp codecOpts
+	tvp.register(fs, false)
 	return func(ctx context.Context, files []string) error {
 		path, err := oneFile(files)
 		if err != nil {
 			return err
 		}
 		cfg, err := co.config(o, core.NameFromPath(path))
+		if err != nil {
+			return err
+		}
+		fitIdx, err := tvp.apply(&cfg, false, true)
 		if err != nil {
 			return err
 		}
@@ -238,24 +316,45 @@ func setupGIF(fs *flag.FlagSet, o *common) func(context.Context, []string) error
 		if err != nil {
 			return err
 		}
-		// A GIF has no audio: the frames that fit.
-		res, err := video.BuildTrimmed(ctx, frames, nil, fps, cfg.Quality, cfg.MaxVideoMB, mt.fit(false))
+		var res video.Result
+		if cfg.VideoCodec.IsTVP() {
+			label := "Encoding TVP"
+			if cfg.VideoCodec.IsDMG() {
+				label = "Encoding TVP DMG"
+			}
+			res, err = video.BuildTVPGIF(ctx, frames, m.Delay, cfg, fitIdx == videoFitQuality, mt.frames(label))
+			if err != nil {
+				return err
+			}
+			mt.end()
+			return wroteClipDuration(cfg, res, video.GIFDuration(m.Delay, res.FramesUsed), video.GIFDuration(m.Delay, res.FramesTotal), res.Quality, fitIdx, "frames")
+		}
+		quality := cfg.Quality
+		if fitIdx == videoFitQuality {
+			res, quality, err = video.BuildGIFFit(ctx, frames, m.Delay, cfg.MaxVideoMB, video.NewPaletteCache(), mt.frames("Fitting frames"))
+		} else {
+			res, err = video.BuildGIF(ctx, frames, m.Delay, quality, cfg.MaxVideoMB, mt.fit(false))
+		}
 		if err != nil {
 			return err
 		}
 		mt.end()
-		return wroteClip(cfg, res, fps, cfg.Quality, videoFitTrim)
+		return wroteClip(cfg, res, video.GIFDisplayFPS, quality, fitIdx, "display pairs")
 	}
 }
 
 func setupVideo(fs *flag.FlagSet, o *common) func(context.Context, []string) error {
 	o.register(fs, false)
 	var co clipOpts
-	co.register(fs)
-	fps := fs.Int("fps", 24, "frame rate (lowered to the source's when that is lower)")
-	fit := newChoice(videoFitWords[videoFitTrim], videoFitWords...)
-	fs.Var(fit, "fit", "`mode` when the clip does not fit -max-mb: trim (shorten it), "+
-		"quality (lower the quality until it fits), split (several ROMs: name_part1, name_part2…)")
+	co.register(fs, core.ScalingBilinear)
+	def := core.DefaultConfig()
+	fs.IntVar(&co.contrast, "contrast", def.VideoContrast, "midtone contrast boost, 0-100 (0 disables)")
+	fs.IntVar(&co.sharpness, "sharpness", def.VideoSharpness, "edge enhancement after scaling, 0-100 (0 disables)")
+	fps := fs.Float64("fps", 24, "frame rate, e.g. 12.5 (default capped at the source rate)")
+	autoDetail := fs.Bool("auto-detail", false, "adapt contrast and sharpness per frame using the sliders as reference strengths")
+	var tvp codecOpts
+	tvp.register(fs, true)
+	mute := fs.Bool("mute", false, "omit audio from the video ROM")
 	return func(ctx context.Context, files []string) error {
 		path, err := oneFile(files)
 		if err != nil {
@@ -265,15 +364,21 @@ func setupVideo(fs *flag.FlagSet, o *common) func(context.Context, []string) err
 		if err != nil {
 			return err
 		}
-		if *fps < 1 || *fps > 60 {
+		if !(*fps >= 1 && *fps <= 60) {
 			return usagef("-fps must be between 1 and 60")
+		}
+		cfg.VideoAutoDetail = *autoDetail
+		cfg.MuteVideo = *mute
+		fitIdx, err := tvp.apply(&cfg, true, *mute)
+		if err != nil {
+			return err
 		}
 		if err := o.requireTools(&cfg, false, true); err != nil {
 			return err
 		}
 		if !isSet(fs, "fps") {
-			if sf, err := ffmpeg.ProbeFPS(path); err == nil && sf > 0 && float64(*fps) > sf {
-				*fps = video.CapFPS(sf)
+			if sf, err := ffmpeg.ProbeFPS(path); err == nil && sf > 0 && *fps > sf {
+				*fps = max(1, sf)
 			}
 		}
 		size, err := ffmpeg.ProbeFrameSize(path)
@@ -288,13 +393,28 @@ func setupVideo(fs *flag.FlagSet, o *common) func(context.Context, []string) err
 			return err
 		}
 		mt.say("Extracting audio…")
-		audio := video.ExtractAudio(path)
-		mt.say(fmt.Sprintf("%d frames @ %d fps, %d KB audio", len(frames), *fps, len(audio)/1024))
+		var audio []byte
+		if !*mute {
+			audio = video.ExtractAudio(path)
+		}
+		mt.say(fmt.Sprintf("%d frames @ %g fps, %d KB audio", len(frames), *fps, len(audio)/1024))
 
-		rate := float64(*fps)
+		rate := *fps
 		quality := cfg.Quality
 		var res video.Result
-		switch fit.index() {
+		if cfg.VideoCodec.IsTVP() {
+			label := "Encoding TVP"
+			if cfg.VideoCodec.IsDMG() {
+				label = "Encoding TVP DMG"
+			}
+			res, err = video.BuildTVP(ctx, frames, audio, rate, cfg, fitIdx == videoFitQuality, mt.frames(label))
+			if err != nil {
+				return err
+			}
+			mt.end()
+			return wroteClip(cfg, res, rate, res.Quality, fitIdx, "frames")
+		}
+		switch fitIdx {
 		case videoFitSplit:
 			parts, err := video.BuildParts(ctx, frames, audio, rate, quality, cfg.MaxVideoMB, mt.fit(true))
 			if err != nil {
@@ -311,20 +431,26 @@ func setupVideo(fs *flag.FlagSet, o *common) func(context.Context, []string) err
 			return err
 		}
 		mt.end()
-		return wroteClip(cfg, res, rate, quality, fit.index())
+		return wroteClip(cfg, res, rate, quality, fitIdx, "frames")
 	}
 }
 
 // romPath is where video.WriteROM puts the ROM name.
-func romPath(dir, name string) string {
+func romPath(dir, name string) string { return outputPath(dir, name+".gbc") }
+
+func outputPath(dir, name string) string {
 	if abs, err := filepath.Abs(dir); err == nil {
 		dir = abs
 	}
-	return filepath.Join(dir, name+".gbc")
+	return filepath.Join(dir, name)
 }
 
 // wroteClip writes a video ROM and reports it.
-func wroteClip(cfg core.ConvertConfig, res video.Result, fps float64, quality, fit int) error {
+func wroteClip(cfg core.ConvertConfig, res video.Result, fps float64, quality, fit int, unit string) error {
+	return wroteClipDuration(cfg, res, float64(res.FramesUsed)/fps, float64(res.FramesTotal)/fps, quality, fit, unit)
+}
+
+func wroteClipDuration(cfg core.ConvertConfig, res video.Result, usedSec, totalSec float64, quality, fit int, unit string) error {
 	if err := video.WriteROM(cfg.OutputDir, cfg.Name, res.ROM); err != nil {
 		return err
 	}
@@ -332,12 +458,11 @@ func wroteClip(cfg core.ConvertConfig, res video.Result, fps float64, quality, f
 	if fit == videoFitQuality {
 		qualityText = "average " + qualityText
 	}
-	fmt.Fprintf(os.Stderr, "%s, %d/%d frames, %s\n", formatBytes(len(res.ROM)), res.FramesUsed, res.FramesTotal, qualityText)
+	fmt.Fprintf(os.Stderr, "%s, %d/%d %s, %s\n", formatBytes(len(res.ROM)), res.FramesUsed, res.FramesTotal, unit, qualityText)
 	if res.Truncated() {
-		fmt.Fprintf(os.Stderr, "Trimmed to %.1f of %.1f s to fit %d MB.\n",
-			float64(res.FramesUsed)/fps, float64(res.FramesTotal)/fps, cfg.MaxVideoMB)
+		fmt.Fprintf(os.Stderr, "Trimmed to %.1f of %.1f s to fit %d MB.\n", usedSec, totalSec, cfg.MaxVideoMB)
 	}
-	fmt.Println(romPath(cfg.OutputDir, cfg.Name))
+	fmt.Println(outputPath(cfg.OutputDir, cfg.Name+video.ROMExtension(res.ROM)))
 	return nil
 }
 

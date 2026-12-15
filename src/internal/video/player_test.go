@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"image"
+	"image/color"
 	"math/rand"
 	"testing"
 )
@@ -15,6 +16,7 @@ import (
 type playerCPU struct {
 	rom                    []byte
 	wram                   [0x2000]byte
+	oam                    [160]byte
 	hram                   [0x80]byte
 	io                     [0x80]byte
 	ie, ifl                byte
@@ -29,6 +31,7 @@ type playerCPU struct {
 	err                    error
 	late                   int // halts entered with the interrupt already pending
 	scy                    []scyWrite
+	nr50                   []byte
 }
 
 type scyWrite struct {
@@ -65,6 +68,15 @@ func (p *playerCPU) rd(a uint16) uint8 {
 		return p.ie
 	case a >= 0xFF80:
 		return p.hram[a-0xFF80]
+	case a == 0xff41 && p.lcdOn && p.ly() < 144 && p.rom[0x1ff6] == 3:
+		dot := (p.cyc - p.lcdStart) % cpuLine
+		if dot < 40 {
+			return p.io[0x41] | 2
+		}
+		if dot < 155 {
+			return p.io[0x41] | 3
+		}
+		return p.io[0x41]
 	case a == 0xFF44:
 		return p.ly()
 	case a == 0xFF0F:
@@ -79,6 +91,8 @@ func (p *playerCPU) rd(a uint16) uint8 {
 
 func (p *playerCPU) wr(a uint16, v uint8) {
 	switch {
+	case a >= 0xfe00 && a < 0xfea0:
+		p.oam[a-0xfe00] = v
 	case a >= 0x2000 && a < 0x3000:
 		p.bankLo = int(v)
 	case a >= 0x3000 && a < 0x4000:
@@ -101,12 +115,17 @@ func (p *playerCPU) wr(a uint16, v uint8) {
 	case a == 0xFF07:
 		p.timerOn = v&4 != 0
 	case a == 0xFF40:
+		p.io[0x40] = v
 		if v&0x80 != 0 && !p.lcdOn {
 			p.lcdStart = p.cyc
 		}
 		p.lcdOn = v&0x80 != 0
 	case a == 0xFF42:
+		p.io[0x42] = v
 		p.scy = append(p.scy, scyWrite{p.cyc, v})
+	case a == 0xFF24:
+		p.nr50 = append(p.nr50, v)
+		p.io[a-0xFF00] = v
 	case a >= 0xFF00:
 		p.io[a-0xFF00] = v
 	}
@@ -306,6 +325,9 @@ func (p *playerCPU) step() int {
 	case 0x31:
 		p.sp = p.fetch16()
 		return 3
+	case 0x33:
+		p.sp++
+		return 2
 	case 0x02:
 		p.wr(p.bc(), p.a)
 		return 2
@@ -321,6 +343,12 @@ func (p *playerCPU) step() int {
 		return 2
 	case 0x2A:
 		p.a = p.rd(p.hl())
+		p.setHL(p.hl() + 1)
+		return 2
+	case 0x0a:
+		p.a = p.rd(uint16(p.b)<<8 | uint16(p.c))
+		return 2
+	case 0x23:
 		p.setHL(p.hl() + 1)
 		return 2
 	case 0x13:
@@ -377,6 +405,58 @@ func (p *playerCPU) step() int {
 	case 0xC9:
 		p.pc = p.pop()
 		return 4
+	case 0x09, 0x19, 0x29: // add hl, bc/de/hl
+		v := p.bc()
+		if op == 0x19 {
+			v = p.de()
+		} else if op == 0x29 {
+			v = p.hl()
+		}
+		sum := uint32(p.hl()) + uint32(v)
+		p.f &= flagZ
+		if p.hl()&0xfff+v&0xfff > 0xfff {
+			p.f |= flagH
+		}
+		if sum > 0xffff {
+			p.f |= flagC
+		}
+		p.setHL(uint16(sum))
+		return 2
+	case 0xc5: // push bc
+		p.sp -= 2
+		p.wr(p.sp, p.c)
+		p.wr(p.sp+1, p.b)
+		return 4
+	case 0xc1: // pop bc
+		v := p.pop()
+		p.b, p.c = byte(v>>8), byte(v)
+		return 3
+	case 0xD5: // push de
+		p.sp -= 2
+		p.wr(p.sp, p.e)
+		p.wr(p.sp+1, p.d)
+		return 4
+	case 0xe5, 0xf5: // push hl/af
+		p.sp -= 2
+		hi, lo := p.h, p.l
+		if op == 0xf5 {
+			hi, lo = p.a, p.f
+		}
+		p.wr(p.sp, lo)
+		p.wr(p.sp+1, hi)
+		return 4
+	case 0xf1:
+		v := p.pop()
+		p.a, p.f = byte(v>>8), byte(v)&0xf0
+		return 3
+	case 0xfb: // native test schedules STAT after EI
+		return 1
+	case 0xd9:
+		p.pc = p.pop()
+		return 4
+	case 0xE1:
+		p.setHL(p.pop())
+		return 3
 	case 0xD1:
 		v := p.pop()
 		p.d, p.e = uint8(v>>8), uint8(v)
@@ -411,6 +491,14 @@ func (p *playerCPU) step() int {
 		cb := p.fetch()
 		r := cb & 7
 		switch {
+		case cb >= 0x80: // res/set
+			mask := byte(1 << (cb >> 3 & 7))
+			v := p.r8(r) &^ mask
+			if cb >= 0xc0 {
+				v |= mask
+			}
+			p.setR8(r, v)
+			return cost(2, 4, r)
 		case cb&0xF8 == 0x28: // sra
 			v := p.r8(r)
 			p.f = (v & 1) << 4
@@ -481,6 +569,12 @@ func checkPlayer(t testing.TB, name string, rom []byte, sim []simFrame) {
 		if len(writes[k]) == 0 {
 			start[t0%cpuLine] = true
 		}
+		// In this CPU model the original GBVP3 renderer issued its 20
+		// writes at 46,50,...,122. Detect a uniform phase shift as well as
+		// jitter. These are instruction timestamps, not PPU fetch times.
+		if got, want := t0%cpuLine, int64(46+4*len(writes[k])); got != want {
+			t.Fatalf("%s: frame %d line %d SCY write %d at %d, want %d", name, k.frame, k.ly, len(writes[k]), got, want)
+		}
 		writes[k] = append(writes[k], w.v)
 	}
 	if len(start) != 1 {
@@ -507,6 +601,118 @@ func checkPlayer(t testing.TB, name string, rom []byte, sim []simFrame) {
 	}
 }
 
+// TestCompactCommands exercises every new entry point in the embedded ROM,
+// including a page crossing after a run and a switched-bank span.
+func TestCompactCommands(t *testing.T) {
+	e := newGBVP3Enc(64)
+	e.output[videoBankOffset] = 2
+	for i := range gbvp3ChunkBytes {
+		e.output[audioStart+i] = gbvp3Silence
+	}
+	e.output[audioStart+gbvp3ChunkBytes-1] = 0xff
+	e.pos = 0x8000
+	e.output[e.pos] = 1
+	e.pos += 65
+	span := func(y, width int) {
+		e.output[e.pos] = byte(20 + 3*(width-3))
+		e.output[e.pos+1] = gbvp3SlotLow(y) + byte(20-width)
+		e.pos += 2
+		for i := range width {
+			e.output[e.pos] = byte(33 + i*7)
+			e.pos++
+		}
+	}
+	for y := 0; y < 288; y++ {
+		switch {
+		case y == 0:
+			// A 12-line run returns at the next WRAM page.
+			addr := gbvp3RunReturn - 11
+			e.output[e.pos], e.output[e.pos+1], e.output[e.pos+2] = 2, byte(addr), byte(addr>>8)
+			e.pos += 3
+			y = 12
+			span(y, 7)
+		case y >= 13 && y <= 20:
+			span(y, 3+2*(y-13))
+		case y == 24:
+			span(y, 17)
+		case y == 36:
+			e.output[e.pos] = 1
+			e.nextBank()
+			span(y, 13)
+		default:
+			e.output[e.pos], e.output[e.pos+1] = gbvp3OpFill, byte(y*3)
+			e.pos += 2
+		}
+	}
+	res := newResult(e.finish(), 1, 1)
+	_, stats := checkROM(t, "compact", res, 1)
+	if stats.maxCycles != 218 || stats.bankLines != 1 || stats.runLines != 1 {
+		t.Fatalf("unexpected trace %+v", stats)
+	}
+}
+
+func TestSilentAudioLoop(t *testing.T) {
+	res, err := BuildROM(t.Context(), []image.Image{solid(color.RGBA{A: 255})}, nil, 0.25, 4, 1, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := runPlayer(res.ROM, 225)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p.nr50) < 211*154 {
+		t.Fatal("did not play past a full audio bank")
+	}
+	for i, v := range p.nr50[10:] {
+		if v != gbvp3NR50(7) {
+			t.Fatalf("non-silent sample %d: %x", i, v)
+		}
+	}
+}
+
+// TestPlayerAudio checks the actual NR50 writes across a bank boundary
+// and into the next playback loop, including the saved sample on line 153.
+func TestPlayerAudio(t *testing.T) {
+	frames := []image.Image{noiseFrame(rand.New(rand.NewSource(12)))}
+	const fps = 0.125
+	res, err := BuildROM(t.Context(), frames, testAudio(1, fps), fps, 4, 1, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, levels, _ := simulateGBVP3(t, res.ROM)
+	n := len(levels) / gbvp3FrameSamples
+	if n <= rom0AudioChunks+audioChunksPerBank {
+		t.Fatal("missing audio bank switch")
+	}
+	p, err := runPlayer(res.ROM, n+16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p.scy) == 0 {
+		t.Fatal("no video output")
+	}
+	// Playback starts in VBlank (144..153). On the last field the end
+	// marker at LY 144 interrupts output until the next initial VBlank.
+	at := 10
+	for i := 0; i < n+2; i++ {
+		if i == n {
+			at += 10
+		}
+		lines := gbvp3FrameSamples
+		if i == n-1 {
+			lines = 145
+		}
+		for ly := 0; ly < lines; ly++ {
+			sample := (i%n)*gbvp3FrameSamples + ly
+			want := gbvp3NR50(int(levels[sample]))
+			if at >= len(p.nr50) || p.nr50[at] != want {
+				t.Fatalf("frame %d line %d: expected NR50 %x at %d", i, ly, want, at)
+			}
+			at++
+		}
+	}
+}
+
 // TestHighBanks plays a stream past bank $100, where the bank number's low
 // byte repeats the MBC1 holes ($11F, $120, ...) but there are none: the
 // player once skipped field B from $11F to $121 there and crashed.
@@ -519,7 +725,7 @@ func TestHighBanks(t *testing.T) {
 	// Silence that fills the audio up to bank $FD (210 chunks a bank, $20,
 	// $40 and $60 skipped; the video bank is a byte), so the video starts at
 	// $FE.
-	pcm := make([]byte, (0xFD-3)*210*gbvp3FrameSamples*2)
+	pcm := make([]byte, (rom0AudioChunks+(0xFD-3)*audioChunksPerBank)*gbvp3FrameSamples*2)
 	for i := range pcm {
 		pcm[i] = 128
 	}
@@ -530,7 +736,7 @@ func TestHighBanks(t *testing.T) {
 	if res.Truncated() {
 		t.Fatalf("truncated")
 	}
-	start, end := int(res.ROM[0x4000]), res.Used/0x4000
+	start, end := int(res.ROM[videoBankOffset]), res.Used/0x4000
 	if start != 0xFE || end <= 0x121 {
 		t.Fatalf("video in banks %#x-%#x, want across $11F-$121", start, end)
 	}

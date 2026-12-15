@@ -39,6 +39,7 @@ type encoder struct {
 	maxBanks      int
 	cache         *PaletteCache
 	tiles         []tileBest
+	partials      []palettePartial
 	// fixedBlack keeps colour 0 at pure black, and every all-black tile row
 	// on the combination of that colour alone, so letterbox bars never change
 	// (see hasBars).
@@ -81,8 +82,8 @@ func (c *PaletteCache) put(fi int, e paletteEntry) {
 
 const mbc5MaxBanks = 512
 
-// ErrAudioOverflow means the audio stream leaves no room for any frame.
-var ErrAudioOverflow = errors.New("the audio alone does not fit into the ROM size limit")
+// ErrAudioOverflow also covers the one-byte video start bank limit.
+var ErrAudioOverflow = errors.New("audio exceeds the ROM or player bank limit; trim or split the clip")
 
 func BanksFromMB(mb int) int {
 	if mb <= 0 {
@@ -104,7 +105,7 @@ func newEncoder(maxBanks int) *encoder {
 	}
 	e := &encoder{
 		output:   make([]byte, 1024*1024*8+0x4000),
-		pos:      0x4001,
+		pos:      audioStart,
 		holdrand: 1,
 		workers:  runtime.NumCPU(),
 		maxBanks: maxBanks,
@@ -292,6 +293,13 @@ type worstPixel struct {
 	r, g, b uint8
 }
 
+// Each worker owns one histogram across successive palette iterations.
+type palettePartial struct {
+	hist  [gbPaletteLen][3][256]uint32
+	score uint64
+	worst []worstPixel
+}
+
 // keepWorst adds p to list, which holds the worst pixels so far.
 func keepWorst(list []worstPixel, p worstPixel) []worstPixel {
 	if len(list) < gbvp3Worst {
@@ -315,23 +323,21 @@ func keepWorst(list []worstPixel, p worstPixel) []worstPixel {
 // minimises the summed |Δ| the score counts. A colour no pixel uses restarts
 // at one of the worst matched pixels.
 func (e *encoder) paletteStep(r, g, b []uint8, palette, next []encColor, nRows int) uint64 {
-	type partial struct {
-		hist  [gbPaletteLen][3][256]uint32
-		score uint64
-		worst []worstPixel
-	}
 	nw := max(e.workers, 1)
-	parts := make([]partial, nw)
+	if len(e.partials) != nw {
+		e.partials = make([]palettePartial, nw)
+	}
+	parts := e.partials
 	rp := roundPalette(palette)
 	var wg safe.Group
 	chunk := (nRows + nw - 1) / nw
 	for w := 0; w < nw; w++ {
 		lo, hi := w*chunk, min(w*chunk+chunk, nRows)
-		if lo >= hi {
-			continue
-		}
 		wg.Go(func() {
 			p := &parts[w]
+			p.hist = [gbPaletteLen][3][256]uint32{}
+			p.score = 0
+			p.worst = p.worst[:0]
 			var d pixelDists
 			for row := lo; row < hi; row++ {
 				off := row * 8
@@ -418,7 +424,7 @@ func (e *encoder) finish() []byte {
 	e.pos++
 	e.pos += 0x3fff
 	e.pos &= ^0x3fff
-	return e.output[0x4000:e.pos]
+	return e.output[videoBankOffset:e.pos]
 }
 
 // optimizePalette refines palette for frame fi in place. The result depends

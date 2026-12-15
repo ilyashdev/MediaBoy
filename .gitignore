@@ -26,9 +26,26 @@ MediaBoy
 # Release build output
 /dist/
 /build/
+/out/
 /pkg/
 MediaBoy-*.zip
 MediaBoy-*.tar.gz
+
+# Python bytecode
+__pycache__/
+*.pyc
+
+# AI agent notes and internal docs
+/agent.md
+/AGENTS.md
+/CLAUDE.md
+/acritecture.md
+/compression-review.md
+/hdma.md
+/issues.md
+/native-probe.md
+/native3.md
+/worklog.md
 
 # OS / editor cruft
 .DS_Store
