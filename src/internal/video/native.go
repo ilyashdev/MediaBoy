@@ -112,14 +112,17 @@ type probeVariant struct {
 
 func probeDictionary(ctx context.Context, frames []image.Image, ref []nativeFrame, rom []byte, lcd bool) ([]probeTile, *rowCodes) {
 	counts := map[probeTile]int{}
+	metrics := map[probeTile]vqMetric{}
 	var batch [32][360]probeTile
+	var groups [32][360]byte
 	for start := 0; start < len(frames); start += len(batch) {
 		n := min(len(batch), len(frames)-start)
 		parallelCells(n, true, func(i int) {
 			var d probeCosts
 			pal := evalPalette(ref[start+i].palette[0], lcd)
 			for k := range 360 {
-				p, _ := d.fit(frames[start+i], k, pal)
+				p, base := d.fit(frames[start+i], k, pal)
+				groups[i][k] = byte(base / 4)
 				batch[i][k] = p.canonical()
 			}
 		})
@@ -127,8 +130,28 @@ func probeDictionary(ctx context.Context, frames []image.Image, ref []nativeFram
 			return nil, nil
 		}
 		for i := range n {
-			for _, p := range batch[i] {
+			pal := evalPalette(ref[start+i].palette[0], lcd)
+			var distances [8]vqMetric
+			if rom[0x1ff6] == 3 {
+				for g := range distances {
+					k := 0
+					for a := 0; a < 4; a++ {
+						for b := a + 1; b < 4; b++ {
+							distances[g][k] = int64(1 + dist3(pal[g*4+a], pal[g*4+b]))
+							k++
+						}
+					}
+				}
+			}
+			for j, p := range batch[i] {
 				counts[p]++
+				if rom[0x1ff6] == 3 {
+					m := metrics[p]
+					for k, d := range distances[groups[i][j]] {
+						m[k] += d
+					}
+					metrics[p] = m
+				}
 			}
 		}
 	}
@@ -138,6 +161,19 @@ func probeDictionary(ctx context.Context, frames []image.Image, ref []nativeFram
 			p.put(i, byte(v))
 		}
 		counts[p] = 1 << 30
+	}
+	for a := range 4 {
+		for b := a + 1; b < 4; b++ {
+			var p probeTile
+			for i := range 64 {
+				if ((i/8)^(i%8))&1 == 0 {
+					p.put(i, byte(a))
+				} else {
+					p.put(i, byte(b))
+				}
+			}
+			counts[p.canonical()] = max(counts[p.canonical()], 1<<29)
+		}
 	}
 	var tiles []probeTile
 	for p := range counts {
@@ -152,7 +188,7 @@ func probeDictionary(ctx context.Context, frames []image.Image, ref []nativeFram
 	})
 	n := min(272, len(tiles))
 	if rom[0x1ff6] == 3 {
-		return trainVQ(ctx, tiles, counts), trainRows(rom, tiles[n:], counts)
+		return trainVQ(ctx, tiles, metrics), trainRows(rom, tiles[n:], counts)
 	}
 	return tiles[:n], trainRows(rom, tiles[n:], counts)
 }
@@ -269,15 +305,105 @@ func probePalette(src image.Image, f *nativeFrame, cur *probeMap, variants []pro
 }
 
 func probePaletteLCD(src image.Image, f *nativeFrame, cur *probeMap, variants []probeVariant, lcd bool) {
+	var splitAt [8]int
+	for g := range splitAt {
+		splitAt[g] = 144
+	}
+	probePaletteSplit(src, image.Point{}, f, cur, variants, splitAt, lcd)
+}
+
+func probePaletteWrites(src image.Image, phase image.Point, f *nativeFrame, cur *probeMap, variants []probeVariant, writes []rasterWrite, lcd bool) {
+	if len(writes) == 0 {
+		var splitAt [8]int
+		for g := range splitAt {
+			splitAt[g] = 144
+		}
+		probePaletteSplit(src, phase, f, cur, variants, splitAt, lcd)
+		return
+	}
+	var active [144][8]int
+	for y := range active {
+		for g := range 8 {
+			active[y][g] = -1
+		}
+	}
+	sortedIdx := make([]int, len(writes))
+	for i := range sortedIdx {
+		sortedIdx[i] = i
+	}
+	sort.SliceStable(sortedIdx, func(i, j int) bool {
+		return (writes[sortedIdx[i]][0] & 120) < (writes[sortedIdx[j]][0] & 120)
+	})
+	for _, wi := range sortedIdx {
+		g := int(writes[wi][0] & 7)
+		splitY := 16 + int(writes[wi][0]&120)
+		for y := max(0, splitY); y < 144; y++ {
+			active[y][g] = wi
+		}
+	}
+	var topSums [32][3]int
+	var topWeight [32]int
+	botSums := make([][4][3]int, len(writes))
+	botWeight := make([][4]int, len(writes))
+
+	for k := range 360 {
+		pair := cur[k/20*32+k%20]
+		g := int(pair[1] & 7)
+		id := int(pair[0]) + int(pair[1]&8)*32
+		indices := variants[4*id+int(pair[1]>>5)].pixels
+		for i, v := range indices {
+			x, y := k%20*8+i%8, k/20*8+i/8
+			c := rgbAt(src, x, y)
+			l := lum(c)
+			localEdge := 0
+			if x > 0 {
+				localEdge = max(localEdge, abs8(l-lum(rgbAt(src, x-1, y))))
+			}
+			if y > 0 {
+				localEdge = max(localEdge, abs8(l-lum(rgbAt(src, x, y-1))))
+			}
+			w := 1 + min(3, localEdge/20)
+			sy := min(143, max(0, y-phase.Y))
+			wi := active[sy][g]
+			if wi < 0 {
+				j := 4*g + int(v)
+				topSums[j][0] += w * c[0]
+				topSums[j][1] += w * c[1]
+				topSums[j][2] += w * c[2]
+				topWeight[j] += w
+			} else {
+				botSums[wi][v][0] += w * c[0]
+				botSums[wi][v][1] += w * c[1]
+				botSums[wi][v][2] += w * c[2]
+				botWeight[wi][v] += w
+			}
+		}
+	}
+	for j, n := range topWeight {
+		if n > 0 {
+			f.palette[0][j] = snapChannelColor((topSums[j][0]+n/2)/n, (topSums[j][1]+n/2)/n, (topSums[j][2]+n/2)/n, lcd)
+		}
+	}
+	for wi := range writes {
+		for v := range 4 {
+			if n := botWeight[wi][v]; n > 0 {
+				col := snapChannelColor((botSums[wi][v][0]+n/2)/n, (botSums[wi][v][1]+n/2)/n, (botSums[wi][v][2]+n/2)/n, lcd)
+				putColor(writes[wi][1+2*v:], col)
+			}
+		}
+	}
+}
+
+func probePaletteSplit(src image.Image, phase image.Point, f *nativeFrame, cur *probeMap, variants []probeVariant, splitAt [8]int, lcd bool) {
 	var d probeCosts
-	var sums [32][3]int
-	var weight [32]int
-	ep := evalPalette(f.palette[0], lcd)
+	var sums [2][32][3]int
+	var weight [2][32]int
+	ep := [2][32][3]int{evalPalette(f.palette[0], lcd), evalPalette(f.palette[1], lcd)}
 	for k := range 360 {
 		var indices [64]byte
 		var base int
 		if cur == nil {
-			p, b := d.fit(src, k, ep)
+			p, b := d.fit(src, k, ep[0])
 			base = b
 			for i := range 64 {
 				indices[i] = p.pixel(i)
@@ -288,37 +414,63 @@ func probePaletteLCD(src image.Image, f *nativeFrame, cur *probeMap, variants []
 			id := int(pair[0]) + int(pair[1]&8)*32
 			indices = variants[4*id+int(pair[1]>>5)].pixels
 		}
+		g := base / 4
 		for i, v := range indices {
 			j := base + int(v)
-			c := rgbAt(src, k%20*8+i%8, k/20*8+i/8)
-			sums[j][0] += c[0]
-			sums[j][1] += c[1]
-			sums[j][2] += c[2]
-			weight[j]++
+			x, y := k%20*8+i%8, k/20*8+i/8
+			c := rgbAt(src, x, y)
+			l := lum(c)
+			localEdge := 0
+			if x > 0 {
+				localEdge = max(localEdge, abs8(l-lum(rgbAt(src, x-1, y))))
+			}
+			if y > 0 {
+				localEdge = max(localEdge, abs8(l-lum(rgbAt(src, x, y-1))))
+			}
+			w := 1 + min(3, localEdge/20)
+			zone := 0
+			if y-phase.Y >= splitAt[g] {
+				zone = 1
+			}
+			sums[zone][j][0] += w * c[0]
+			sums[zone][j][1] += w * c[1]
+			sums[zone][j][2] += w * c[2]
+			weight[zone][j] += w
 		}
 	}
-	for j, n := range weight {
-		if n > 0 {
-			f.palette[0][j] = snapChannelColor((sums[j][0]+n/2)/n, (sums[j][1]+n/2)/n, (sums[j][2]+n/2)/n, lcd)
+	for zone := range 2 {
+		for j, n := range weight[zone] {
+			if n > 0 {
+				f.palette[zone][j] = snapChannelColor((sums[zone][j][0]+n/2)/n, (sums[zone][j][1]+n/2)/n, (sums[zone][j][2]+n/2)/n, lcd)
+			}
 		}
 	}
-	f.palette[1] = f.palette[0]
+	for g := range 8 {
+		if splitAt[g] >= 144 {
+			copy(f.palette[1][4*g:4*g+4], f.palette[0][4*g:4*g+4])
+		}
+	}
 }
 
 func nativePCM(pcm []byte, n int) []byte {
-	src := gbvp3Condition(pcm)
+	return nativePCMFor(pcm, n, false)
+}
+
+func nativePCMFor(pcm []byte, n int, exactSlots bool) []byte {
+	src, silent := nativeCondition(pcm)
+	if silent || len(src) == 0 {
+		return bytes.Repeat([]byte{0x88}, n)
+	}
+	rs := nativeResampleSlots(src, 2*n, exactSlots)
 	out := make([]byte, n)
-	for i := range 2 * n {
-		pos := float64(i) * audioRate / (128 * gbFPSConst)
-		j := int(pos)
-		v := 0.0
-		if j < len(src) {
-			frac := pos - float64(j)
-			v = src[j]*(1-frac) + src[min(j+1, len(src)-1)]*frac
-		}
-		x := byte(max(0, min(15, int(math.Round(8+7*v)))))
+	var err float64
+	for i, v := range rs {
+		u := 7.5 + 7.5*v - 0.65*err
+		q := max(0, min(15, math.Round(u)))
+		err = max(-0.5, min(0.5, q-u))
+		x := byte(q)
 		// After the latched sample CH3 reads index 1. Index 0 plays last.
-		j = (i &^ 31) + (i+1)%32
+		j := (i &^ 31) + (i+1)%32
 		out[j/2] |= x << uint(4*(1-j%2))
 	}
 	return out
@@ -326,17 +478,19 @@ func nativePCM(pcm []byte, n int) []byte {
 
 // NativeOptions enables bounded extra losses only on explicit request.
 type NativeOptions struct {
-	NearPalette, NearAudio, V3, DMG, LCD, FitQuality bool
-	Raster                                           core.RasterMode
+	NearPalette, NearAudio, CH3Audio, V3, DMG, LCD, FitQuality bool
+	Raster                                                     core.RasterMode
 }
 
 // BuildTVP encodes frames with the Tile Video Player (TVP) engine using cfg.
 func BuildTVP(ctx context.Context, frames []image.Image, pcm []byte, fps float64, cfg core.ConvertConfig, fitQuality bool, progress func(int, int)) (Result, error) {
+	ch3 := cfg.TVPAudio == core.TVPAudioCH3 || len(pcm) == 0
 	opts := NativeOptions{
 		V3:          true,
 		DMG:         cfg.VideoCodec.IsDMG(),
+		CH3Audio:    ch3,
 		NearPalette: cfg.TVPNearPalette,
-		NearAudio:   cfg.TVPNearAudio,
+		NearAudio:   cfg.TVPNearAudio && ch3,
 		LCD:         cfg.TVPLCD,
 		FitQuality:  fitQuality && !cfg.VideoCodec.IsDMG(),
 		Raster:      cfg.TVPRaster,
@@ -358,6 +512,20 @@ func (opts NativeOptions) Build(ctx context.Context, frames []image.Image, pcm [
 	}
 	var selected []image.Image
 	var ticks, ends []int
+	if opts.V3 && fps > gbFPSConst/2 {
+		// Distribute the rounded duration across complete display slots.
+		// Start at frame zero and never append a short extra tail.
+		total := max(2, int(math.Round(float64(len(frames))*gbFPSConst/fps)))
+		n := min(len(frames), total/2)
+		for i := range n {
+			start := int(int64(i) * int64(total) / int64(n))
+			end := int(int64(i+1) * int64(total) / int64(n))
+			selected = append(selected, frames[int(int64(start)*int64(len(frames))/int64(total))])
+			ticks = append(ticks, end-start)
+			ends = append(ends, int(int64(end)*int64(len(frames))/int64(total)))
+		}
+		return opts.buildTimed(ctx, selected, ticks, ends, len(frames), pcm, q, maxMB, progress)
+	}
 	units := 0
 	for i, src := range frames {
 		if ctx.Err() != nil {
@@ -463,7 +631,11 @@ func (opts NativeOptions) buildTimed(ctx context.Context, selected []image.Image
 	}
 	player := nativePlayer
 	if opts.V3 {
-		player = player3
+		if opts.CH3Audio {
+			player = player3CH3
+		} else {
+			player = player3
+		}
 	}
 	rom, _, _, n, usedQ, err := opts.packNativeQ(ctx, player, selected, ref, pcm, q, limit, progress, false)
 	if err != nil {
@@ -481,12 +653,30 @@ func (opts NativeOptions) packNative(ctx context.Context, player []byte, frames 
 
 func (opts NativeOptions) packNativeQ(ctx context.Context, player []byte, frames []image.Image, ref []nativeFrame, pcm []byte, q, limit int, progress func(int, int), trace bool) ([]byte, int, []probeMap, int, int, error) {
 	var wave *waveStream
+	useDPCM := opts.V3 && !opts.CH3Audio
+	vblankTiles := nativeVBlankTiles
+	if opts.V3 && opts.CH3Audio {
+		vblankTiles = nativeVBlankTilesCH3
+	}
+	maxTiles := vblankTiles + nativeStreamTiles
+	cycleBudget := nativeDPCMCycleBudget
+	if !opts.V3 || opts.CH3Audio {
+		cycleBudget = nativeCH3CycleBudget
+	}
+	audioBytesPerTick := 64
+	if useDPCM {
+		audioBytesPerTick = nativeDPCMBytesPerTick
+	}
 	if len(pcm) > 0 {
-		total := 0
+		totalTicks := 0
 		for _, f := range ref {
-			total += 64 * f.ticks()
+			totalTicks += f.ticks()
 		}
-		wave = encodeWave(nativePCM(pcm, total), opts.NearAudio)
+		if useDPCM {
+			wave = encodeNativeDPCM(pcm, totalTicks)
+		} else {
+			wave = encodeWave(nativePCMFor(pcm, totalTicks*64, opts.V3), opts.NearAudio)
+		}
 	}
 	for i, src := range frames {
 		if ctx.Err() != nil {
@@ -504,7 +694,11 @@ func (opts NativeOptions) packNativeQ(ctx context.Context, player []byte, frames
 			})
 		}
 		if i > 0 {
-			ref[i].palette[0] = selectNativeGroups(src, ref[i-1].palette[0], ref[i].palette[0], q, opts.LCD)
+			groupQ := q
+			if opts.FitQuality {
+				groupQ = 0
+			}
+			ref[i].palette[0] = selectNativeGroups(src, ref[i-1].palette[0], ref[i].palette[0], groupQ, opts.LCD)
 		}
 		for range 2 {
 			probePaletteLCD(src, &ref[i], nil, nil, opts.LCD)
@@ -537,6 +731,14 @@ func (opts NativeOptions) packNativeQ(ctx context.Context, player []byte, frames
 		copy(rom[0x2000+16*i:], p[:])
 	}
 	copy(rom[0x134:], "MB NATIVE")
+	var sequence []sequenceFrame
+	if opts.V3 {
+		var err error
+		sequence, err = analyzeSequence(ctx, len(frames), func(i int) image.Image { return frames[i] })
+		if err != nil {
+			return nil, 0, nil, 0, q, err
+		}
+	}
 	var complexity []int64
 	var totalComp int64
 	if opts.V3 && perFrame < 3072 {
@@ -548,33 +750,42 @@ func (opts NativeOptions) packNativeQ(ctx context.Context, player []byte, frames
 			if progress != nil {
 				progress(2*len(frames)+(f+1)/2, 3*len(frames))
 			}
-			var diff int64 = 1024
-			if f > 0 {
-				var s int64
-				for y := 4; y < 144; y += 8 {
-					for x := 4; x < 160; x += 8 {
-						a, b := rgbAt(frames[f], x, y), rgbAt(frames[f-1], x, y)
-						s += int64(abs8(a[0]-b[0]) + abs8(a[1]-b[1]) + abs8(a[2]-b[2]))
-					}
-				}
-				diff = 256 + s
-			}
+			diff := sequence[f].motion
 			complexity[f] = diff
 			totalComp += diff
 		}
 	}
-	var colors []colorPacket
 	var audioSize int
+	var pictures []cgbPicture
 	finish := func(rom []byte, used int, maps []probeMap, count int, err error) ([]byte, int, []probeMap, int, error) {
 		if err != nil {
 			return nil, 0, nil, 0, err
 		}
+		if opts.V3 {
+			rom, used = repairCGB(ctx, rom, used, limit-audioSize, frames, ref, pictures, dict, codes, maps, sequence, opts.LCD, vblankTiles, cycleBudget)
+			if err := ctx.Err(); err != nil {
+				return nil, 0, nil, 0, err
+			}
+		}
 		// Budget audio throughout the search, but write it only once,
 		// after tile and raster decisions have fixed the video length.
-		if len(colors) > 0 {
-			var more int
-			rom, more = addColors(rom, colors, wave, audioSize, limit, frames, maps, dict)
-			used += more
+		if audioSize > 0 && wave.dpcm && audioSize < len(wave.raw) {
+			// Fade the actual loop boundary after the winning quality
+			// pass has determined how much video fits.
+			wave = encodeNativeDPCM(pcm, audioSize/nativeDPCMBytesPerTick)
+		}
+		if opts.V3 && len(pictures) > 0 {
+			endAt := func(pos int) int {
+				if audioSize == 0 {
+					return pos
+				}
+				return wave.layout(pos, audioSize, nil)
+			}
+			capacity := min(limit, cartSize(endAt(len(rom))))
+			rom, used = optimizeTileStream(ctx, rom, used, frames[:count], ref[:count], pictures, dict, codes, maps, sequence[:count], opts.LCD, vblankTiles, cycleBudget, func(pos int) bool { return endAt(pos) <= capacity })
+			if err := ctx.Err(); err != nil {
+				return nil, 0, nil, 0, err
+			}
 		}
 		if audioSize > 0 {
 			pos := len(rom)
@@ -585,8 +796,9 @@ func (opts NativeOptions) packNativeQ(ctx context.Context, player []byte, frames
 		return rom, used, maps, count, nil
 	}
 	encode := func(ref []nativeFrame, curQ int, reportProgress bool) ([]byte, int, []probeMap, int, error) {
+		pictures = nil
 		baseLimit := max(8, min(80, 83-(11*curQ+1)/3))
-		detailMax := min(nativeMaxTiles, baseLimit+24+nativeStreamTiles)
+		detailMax := min(maxTiles, baseLimit+24+nativeStreamTiles)
 		rom := bytes.Clone(rom)
 		variants := probeVariants(dict)
 		n, audio := 0, 0
@@ -594,7 +806,7 @@ func (opts NativeOptions) packNativeQ(ctx context.Context, player []byte, frames
 		var phase image.Point
 		var lastPal []byte
 		var prev probeMap
-		var prevFX []byte
+		var prevFX nativeFX
 		var prevShown [144][160][3]int
 		var hasPrevShown bool
 		var maps []probeMap
@@ -611,16 +823,19 @@ func (opts NativeOptions) packNativeQ(ctx context.Context, player []byte, frames
 				}
 				progress(2*len(frames)+done, 3*len(frames))
 			}
-			if opts.V3 && f > 0 {
+			if opts.V3 && sequence[f].cut {
+				phase = image.Point{}
+				hasPrevShown = false
+			} else if opts.V3 && f > 0 {
 				last := phase
 				phase = scroll(frames[f-1], src, phase)
 				if last == (image.Point{}) && phase == last && curQ > 0 && hasPrevShown {
-					src = steady(src, frames[f-1], &prevShown)
+					src = steady(src, frames[f-1], &prevShown, &sequence[f].hold)
 				}
 				src = shifted(src, phase)
 			}
 			// Compare with the palette actually displayed, after dictionary refit.
-			if f > 0 && curQ > 0 {
+			if f > 0 && curQ > 0 && (!opts.V3 || !sequence[f].cut) {
 				ref[f].palette[0] = selectNativeGroups(src, ref[f-1].palette[0], ref[f].palette[0], curQ, opts.LCD)
 			}
 			var cur probeMap
@@ -637,18 +852,52 @@ func (opts NativeOptions) packNativeQ(ctx context.Context, player []byte, frames
 			credit := planned - (len(rom) - 16384)
 			remFrames := max(1, len(frames)-f)
 			remPerFrame := (budget - budget/32 - (len(rom) - 16384)) / remFrames
-			spare := opts.V3 && (perFrame >= 3072 || remPerFrame >= 2048 || credit >= 16384)
+			spare := opts.V3 && (perFrame >= 2400 || remPerFrame >= 1650 || credit >= 8192)
 			if complexity != nil && !spare && totalComp > 0 {
 				avgComp := totalComp / int64(len(frames))
-				if complexity[f] > avgComp*5/4 && credit >= 4096 && remPerFrame >= 1200 {
+				if complexity[f] > avgComp*5/4 && credit >= 2048 && remPerFrame >= 1100 {
 					spare = true
 				}
 			}
 			evalPal := evalPalette(ref[f].palette[0], opts.LCD)
+			maxSplits := 0
+			var preWrites []rasterWrite
+			ref[f].palette[1] = ref[f].palette[0]
+			if opts.V3 {
+				switch opts.Raster {
+				case core.RasterOff:
+					maxSplits = 0
+				case core.RasterMax:
+					if spare {
+						maxSplits = 10
+					} else {
+						maxSplits = 6
+					}
+				default:
+					switch {
+					case spare || credit >= 2048 || perFrame >= 1650:
+						maxSplits = 8
+					case perFrame >= 1100:
+						maxSplits = 3
+					default:
+						maxSplits = 1
+					}
+				}
+				if maxSplits > 0 {
+					preWrites = planFrameSplits(src, phase, &ref[f], maxSplits, opts.LCD, opts.CH3Audio)
+				}
+			}
+			rowPal := buildRowPalettesWrites(ref[f].palette[0], preWrites, phase, opts.LCD)
 			var pending [360]candidate
 			parallelCells(360, opts.V3, func(k int) {
 				var d probeCosts
-				mask, base := d.fit(src, k, evalPal)
+				var mask probeTile
+				var base int
+				if opts.V3 {
+					mask, base = d.fitRows(src, k, &rowPal, phase, true)
+				} else {
+					mask, base = d.fit(src, k, evalPal)
+				}
 				floor := 0
 				for j := range 64 {
 					floor += d[base+int(mask.pixel(j))][j]
@@ -664,9 +913,16 @@ func (opts NativeOptions) packNativeQ(ctx context.Context, player []byte, frames
 						if span >= 4 && span <= 32 {
 							tolerance = 0
 						}
+					} else if credit > 0 && remPerFrame >= 1200 {
+						tolerance /= 2
 					}
 				}
-				pair, gain := d.choose(base, variants, prev[idx], f > 0, tolerance, floor)
+				persistent := 0
+				if opts.V3 && phase == (image.Point{}) {
+					persistent = int(sequence[f].hold[k])
+					weight = weight * (100 + 6*persistent) / 100
+				}
+				pair, gain := d.choose(base, variants, prev[idx], f > 0 && (!opts.V3 || !sequence[f].cut), tolerance, floor)
 				// Also try neighbouring references with their own subpalettes.
 				// This recovers moving contours when the best free palette has a poor pattern.
 				if f > 0 && gain > 0 {
@@ -698,30 +954,51 @@ func (opts NativeOptions) packNativeQ(ctx context.Context, player []byte, frames
 				if spare {
 					threshold = 3 + tolerance*3
 					threshold = weakContourThreshold(span, threshold)
+				} else if opts.V3 && credit > 0 && remPerFrame >= 1200 {
+					threshold = weakContourThreshold(span, 20+tolerance*12)
 				}
-				if gain > 64*3*threshold {
+				if spare && gain > 0 && gain <= 64*3*threshold {
+					// A single missing line can matter more than the mean error.
+					for j, x := range pattern(variants, pair).pixels {
+						if d[4*int(pair[1]&7)+int(x)][j]-d[base+int(mask.pixel(j))][j] > 256 {
+							threshold = 0
+							break
+						}
+					}
+				}
+				if gain > 64*3*threshold/(1+persistent) {
 					t, flip := mask.oriented()
-					_, encoded, _ := codes.best(t)
-					// True RD priority: visual gain per compressed byte.
-					price := len(encoded)
-					if pair == prev[idx] {
-						price += 2
+					// With ample ROM the bottleneck is VRAM uploads. A
+					// compressed blank and a detailed tile both use one slot.
+					price := 16
+					if !opts.V3 || remPerFrame < 3072 {
+						_, encoded, _ := codes.best(t)
+						price = len(encoded)
+						if pair == prev[idx] {
+							price += 2
+						}
 					}
 					priority := int(int64(gain) * 64 / int64(2+price))
 					if opts.V3 {
 						// Prefer a recovered silhouette over another small
 						// improvement to a high-contrast textured cell.
-						sum, squares, saved := 0, 0, 0
+						sum, squares, saved, maxPixErr := 0, 0, 0, 0
 						for i, x := range pattern(variants, pair).pixels {
+							ty := min(143, k/20*8+i/8)
 							y := lum(rgbAt(src, k%20*8+i%8, k/20*8+i/8))
-							a := y - lum(evalPal[4*int(pair[1]&7)+int(x)])
-							b := y - lum(evalPal[base+int(mask.pixel(i))])
+							a := y - lum(rowPal[ty][4*int(pair[1]&7)+int(x)])
+							b := y - lum(rowPal[ty][base+int(mask.pixel(i))])
 							sum += y
 							squares += y * y
-							saved += a*a - b*b
+							diff := a*a - b*b
+							saved += diff
+							if diff > maxPixErr {
+								maxPixErr = diff
+							}
 						}
 						variance := (squares - sum*sum/64) / 64
-						priority = int(int64(max(gain/2, gain+2*saved)) * 4096 * 64 / int64((4096+variance)*(2+price)))
+						priority = int(int64(max(gain/2, gain+2*saved)) * 16384 * 64 / int64((16384+variance)*(2+price)))
+						priority = priority * (100 + min(80, maxPixErr/25)) / 100
 					}
 					pending[k] = candidate{idx, base, gain, priority * weight / 100, t, flip}
 				}
@@ -752,9 +1029,9 @@ func (opts NativeOptions) packNativeQ(ctx context.Context, player []byte, frames
 			var free earlySlots
 			if opts.V3 {
 				if f > 0 {
-					free = availableSlots(&prev, prevFX)
+					free = availableSlots(&prev, &prevFX)
 				}
-				available := free.capacity(len(variants) / 4)
+				available := free.capacityWith(len(variants)/4, vblankTiles)
 				tileLimit = min(tileLimit, available)
 			}
 			var updates []probeTile
@@ -774,12 +1051,12 @@ func (opts NativeOptions) packNativeQ(ctx context.Context, player []byte, frames
 				cur[c.idx] = [2]byte{} // chosen below, after selecting a cache range
 			}
 			if opts.V3 && f+1 < len(frames) && len(updates) < tileLimit && credit >= 0 {
-				updates = free.preload(frames[f+1], evalPalette(ref[f+1].palette[0], opts.LCD), variants, &cur, updates, min(48, tileLimit-len(updates)))
+				updates = free.preloadWith(frames[f+1], evalPalette(ref[f+1].palette[0], opts.LCD), variants, &cur, updates, min(48, tileLimit-len(updates)), vblankTiles)
 			}
 			cursor := 272
 			if len(updates) > 0 {
 				if opts.V3 {
-					cursor = free.slot(&cur, len(variants)/4, len(updates))
+					cursor = free.slotWith(&cur, len(variants)/4, len(updates), vblankTiles)
 				} else {
 					cursor = detailSlot(&cur, len(variants)/4, len(updates))
 				}
@@ -811,28 +1088,32 @@ func (opts NativeOptions) packNativeQ(ctx context.Context, player []byte, frames
 						if assigned[idx] {
 							continue
 						}
-						_, base := d.fit(src, k, evalPal)
+						var base int
+						if opts.V3 {
+							_, base = d.fitRows(src, k, &rowPal, phase, false)
+						} else {
+							_, base = d.fit(src, k, evalPal)
+						}
 						cur[idx], _ = d.choose(base, variants, prev[idx], false, curQ, 0)
 					}
 				}
 			}
-			probePaletteLCD(src, &ref[f], &cur, variants, opts.LCD)
 			if opts.V3 {
-				refine(src, &ref[f], &cur, variants, opts.LCD)
-				harmonizePalette(src, &ref[f], &cur, variants, opts.LCD)
-				if spare {
-					retuneTiles(src, evalPalette(ref[f].palette[0], opts.LCD), &cur, variants, cursor, updates[:len(entries)])
+				probePaletteWrites(src, phase, &ref[f], &cur, variants, preWrites, opts.LCD)
+				refineWrites(src, phase, &ref[f], &cur, variants, preWrites, opts.LCD)
+				harmonizePaletteWrites(src, phase, &ref[f], &cur, variants, preWrites, opts.LCD)
+				if len(entries) > 0 {
+					rowPal = buildRowPalettesWrites(ref[f].palette[0], preWrites, phase, opts.LCD)
+					retuneTilesRows(src, &rowPal, &cur, variants, cursor, updates[:len(entries)])
 				}
+			} else {
+				probePaletteLCD(src, &ref[f], &cur, variants, opts.LCD)
 			}
 			if opts.NearPalette && f > 0 && !opts.V3 {
 				holdNearColors(&ref[f], &ref[f-1])
 			}
-			var fx []byte
+			var fx nativeFX
 			var writes []rasterWrite
-			var splitAt [8]int
-			for g := range splitAt {
-				splitAt[g] = 144
-			}
 			var prevSrc image.Image
 			var prevShownPtr *[144][160][3]int
 			if f > 0 {
@@ -842,53 +1123,58 @@ func (opts NativeOptions) packNativeQ(ctx context.Context, player []byte, frames
 				prevShownPtr = &prevShown
 			}
 			if opts.V3 {
-				maxSplits := 1
-				switch opts.Raster {
-				case core.RasterOff:
-					maxSplits = 0
-				case core.RasterMax:
-					maxSplits = 3
-				default:
-					if credit >= 2048 || perFrame >= 2400 {
-						maxSplits = 3
-					}
+				effMax := maxSplits
+				if opts.Raster == core.RasterMax {
+					effMax = 12
+				} else if opts.Raster == core.RasterAuto && (spare || credit >= 2048 || perFrame >= 1650) {
+					effMax = 10
 				}
-				fx, writes, splitAt = effects(src, prevSrc, prevShownPtr, phase, &ref[f], &cur, variants, maxSplits, opts.LCD)
-				if opts.NearPalette && f > 0 {
-					for z := range 2 {
-						for j, c := range ref[f].palette[z] {
-							if z == 1 && splitAt[j/4] == 144 {
-								ref[f].palette[z][j] = ref[f].palette[0][j]
-								continue
-							}
-							prev := ref[f-1].palette[z][j]
-							if abs8((c[0]>>3)-(prev[0]>>3)) <= 1 && abs8((c[1]>>3)-(prev[1]>>3)) <= 1 && abs8((c[2]>>3)-(prev[2]>>3)) <= 1 {
-								ref[f].palette[z][j] = prev
-							}
-						}
-					}
-					for wi := range writes {
-						g := int(writes[wi][0] & 7)
-						for j := range 4 {
-							putColor(writes[wi][1+2*j:], ref[f].palette[1][g*4+j])
+				fx, writes = effects(src, prevSrc, prevShownPtr, phase, &ref[f], &cur, variants, preWrites, effMax, opts.LCD, opts.CH3Audio, cursor, updates[:len(entries)])
+				if opts.NearPalette && f > 0 && !sequence[f].cut {
+					for j, c := range ref[f].palette[0] {
+						prev := ref[f-1].palette[0][j]
+						if abs8((c[0]>>3)-(prev[0]>>3)) <= 1 && abs8((c[1]>>3)-(prev[1]>>3)) <= 1 && abs8((c[2]>>3)-(prev[2]>>3)) <= 1 {
+							ref[f].palette[0][j] = prev
 						}
 					}
 				}
 			}
 			pkt := probePacket(&ref[f], &prev, &cur, f == 0)
 			pal := pkt[1:65]
-			pkt, cmdAt := compactNative(pkt, lastPal, &prev, &cur)
+			pkt, _ = compactNative(pkt, lastPal, &prev, &cur)
 			lastPal = pal
 			if len(updates) > 0 {
-				count, payload := codes.encode(updates)
+				count, payload := codes.encodeBudget(updates, cycleBudget)
 				pkt = append(pkt[:len(pkt)-1], 64, count, byte((cursor-256)>>4), byte(cursor<<4))
 				pkt = append(pkt, payload...)
 			}
-			var fxLen int
-			odd := ref[f].ticks()&1 != 0
 			if opts.V3 {
-				fxBytes := serializeFX(fx, writes, odd)
-				fxLen = len(fxBytes)
+				odd := ref[f].ticks()&1 != 0
+				fxBytes := serializeFXV3(&fx, writes, odd)
+				// Finalize extra colours before recording the displayed frame.
+				// In tight streams spend only earned credit. Do not cross a
+				// bank boundary just to add an optional raster write.
+				if opts.Raster != core.RasterOff && len(writes) < 12 && (remPerFrame >= 2400 || credit > 0 || remFrames == 1) {
+					choices := extraColorsWrites(frames[f], prevSrc, prevShownPtr, &cur, variants, &fx, ref[f].palette[0], writes, opts.LCD, opts.CH3Audio)
+					base := len(pkt) + len(fxBytes) + 1
+					pos := len(rom)
+					if pos%16384+base > 16384 {
+						pos += 16384 - pos%16384
+					}
+					room := min(16384-pos%16384-base, limit-pos-base)
+					if wave != nil {
+						room = min(room, limit-pos-base-audio-audioBytesPerTick*ref[f].ticks())
+					}
+					if remPerFrame < 2400 && remFrames > 1 {
+						room = min(room, credit/4)
+					}
+					if take := min(len(choices), room/9); take > 0 {
+						for _, choice := range choices[:take] {
+							writes = append(writes, choice.write)
+						}
+						fxBytes = serializeFXV3(&fx, writes, odd)
+					}
+				}
 				pkt = append(append([]byte{pkt[0]}, fxBytes...), pkt[1:]...)
 			}
 			pad := 0
@@ -897,26 +1183,22 @@ func (opts NativeOptions) packNativeQ(ctx context.Context, player []byte, frames
 			}
 			end := len(rom) + pad + len(pkt) + 1
 			if len(pcm) > 0 {
-				end = wave.layout(end, audio+64*ref[f].ticks(), nil)
+				end = wave.layout(end, audio+audioBytesPerTick*ref[f].ticks(), nil)
 			}
 			if end > limit {
 				break
 			}
 			n++
 			if len(pcm) > 0 {
-				audio += 64 * ref[f].ticks()
+				audio += audioBytesPerTick * ref[f].ticks()
 			}
 			if pad > 0 {
 				rom = append(rom, bytes.Repeat([]byte{255}, 16384-len(rom)%16384)...)
 				used++
 			}
 			if opts.V3 {
-				var choices []colorChoice
-				if opts.Raster != core.RasterOff {
-					choices = extraColorsAt(frames[f], prevSrc, prevShownPtr, &cur, variants, fx, ref[f].palette[0], splitAt, opts.LCD)
-				}
-				// extraColorsAt reads prevShown through prevShownPtr until this point.
-				prevShown = renderNativeScreen(&cur, variants, fx, ref[f].palette, splitAt)
+				pictures = append(pictures, cgbPicture{cur, fx, writes, cursor, updates})
+				prevShown = renderNativeScreen(&cur, variants, &fx, writes, ref[f].palette[0])
 				if opts.LCD {
 					for y := range prevShown {
 						for x, c := range prevShown[y] {
@@ -925,13 +1207,6 @@ func (opts NativeOptions) packNativeQ(ctx context.Context, player []byte, frames
 					}
 				}
 				hasPrevShown = true
-				if opts.Raster != core.RasterOff {
-					colors = append(colors, colorPacket{
-						start: len(rom), end: len(rom) + len(pkt), command: cmdAt + fxLen, cursor: cursor, fxLen: fxLen,
-						odd: odd, lcd: opts.LCD, fx: fx, writes: writes, updates: updates, choices: choices,
-						fit: &rasterFit{cur, evalPalette(ref[f].palette[0], opts.LCD)},
-					})
-				}
 			}
 			rom = append(rom, pkt...)
 			used += len(pkt)
@@ -959,19 +1234,22 @@ func (opts NativeOptions) packNativeQ(ctx context.Context, player []byte, frames
 	}
 	usedQ := startQ
 	if opts.FitQuality && bestN < len(frames) {
-		bestColors, bestAudio := colors, audioSize
+		bestAudio := audioSize
+		bestPictures := pictures
 		tryEncode := func(tryQ int) ([]byte, int, []probeMap, int, []nativeFrame, error) {
-			colors = nil
 			tryRef := append([]nativeFrame(nil), seed...)
 			r2, u2, m2, n2, err2 := encode(tryRef, tryQ, false)
 			return r2, u2, m2, n2, tryRef, err2
 		}
 		saveBest := func(tryQ int, r2 []byte, u2 int, m2 []probeMap, n2 int, tryRef []nativeFrame) {
 			bestROM, bestUsed, bestMaps, bestN, usedQ = r2, u2, m2, n2, tryQ
-			bestColors, bestAudio = colors, audioSize
+			bestAudio = audioSize
+			bestPictures = pictures
 			copy(ref, tryRef)
 		}
-		if r31, u31, m31, n31, ref31, err31 := tryEncode(31); err31 == nil {
+		if r31, u31, m31, n31, ref31, err31 := tryEncode(31); err31 != nil {
+			return nil, 0, nil, 0, usedQ, err31
+		} else {
 			if n31 > bestN {
 				saveBest(31, r31, u31, m31, n31, ref31)
 			}
@@ -982,7 +1260,10 @@ func (opts NativeOptions) packNativeQ(ctx context.Context, player []byte, frames
 					}
 					mid := (lo + hi) / 2
 					r2, u2, m2, n2, tryRef, err2 := tryEncode(mid)
-					if err2 == nil && n2 == len(frames) {
+					if err2 != nil {
+						return nil, 0, nil, 0, usedQ, err2
+					}
+					if n2 == len(frames) {
 						saveBest(mid, r2, u2, m2, n2, tryRef)
 						hi = mid - 1
 					} else {
@@ -991,9 +1272,13 @@ func (opts NativeOptions) packNativeQ(ctx context.Context, player []byte, frames
 				}
 			}
 		}
-		colors, audioSize = bestColors, bestAudio
+		audioSize = bestAudio
+		pictures = bestPictures
 	}
-	resROM, resUsed, resMaps, resN, resErr := finish(bestROM, bestUsed, bestMaps, bestN, nil)
+	resROM, resUsed, resMaps, resN, resErr := finish(bestROM, bestUsed, bestMaps, bestN, ctx.Err())
+	if err := ctx.Err(); err != nil {
+		return nil, 0, nil, 0, usedQ, err
+	}
 	return resROM, resUsed, resMaps, resN, usedQ, resErr
 }
 
@@ -1005,6 +1290,10 @@ func detailSlot(cur *probeMap, loaded, n int) int {
 }
 
 func (free *earlySlots) slot(cur *probeMap, loaded, n int) int {
+	return free.slotWith(cur, loaded, n, nativeVBlankTiles)
+}
+
+func (free *earlySlots) slotWith(cur *probeMap, loaded, n, vblank int) int {
 	var refs [512]int
 	for _, p := range cur {
 		if p[1]&8 != 0 {
@@ -1020,7 +1309,7 @@ func (free *earlySlots) slot(cur *probeMap, loaded, n int) int {
 		if i < start {
 			score += refs[i] - refs[i+n]
 		}
-		if free != nil && n > nativeVBlankTiles+free[i] {
+		if free != nil && n > vblank+free[i] {
 			continue
 		}
 		if score < cost {

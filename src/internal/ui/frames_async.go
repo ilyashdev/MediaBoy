@@ -5,8 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"image"
-	"image/gif"
-	"os"
+	"math"
 	"path/filepath"
 	"time"
 
@@ -25,27 +24,31 @@ import (
 
 // loadGIF runs on a background goroutine (file dialog callback).
 func (gs *gifEditorState) loadGIF(path string) {
-	f, err := os.Open(path)
+	if !gs.loading.CompareAndSwap(false, true) {
+		return
+	}
+
+	frames, delays, err := imaging.DecodeFrames(path)
 	if err != nil {
+		uiDo(func() { gs.finishLoading(false) })
 		gs.setStatus("Cannot open: " + err.Error())
 		return
 	}
-	defer f.Close()
-
-	m, err := gif.DecodeAll(f)
-	if err != nil {
-		gs.setStatus("GIF decode error: " + err.Error())
-		return
-	}
-	frames := imaging.GIFToFrames(m)
-	if len(frames) == 0 {
-		gs.setStatus("GIF has no frames.")
-		return
-	}
 	uiDo(func() {
+		gs.videoMode = false
+		gs.videoSrcPath = ""
+		gs.audioPCM = nil
+		gs.cfg.VideoAutoDetail = false
+		if gs.autoDetailCheck != nil {
+			gs.autoDetailCheck.SetChecked(false)
+		}
+		if gs.syncSourceUI != nil {
+			gs.syncSourceUI()
+		}
 		gs.setName(path)
-		gs.setFrames(frames, image.Point{}, append([]int(nil), m.Delay...), true)
-		gs.setStatus(fmt.Sprintf("Loaded: %s — %d frames", filepath.Base(path), len(frames)))
+		gs.setFrames(frames, image.Point{}, delays, true)
+		gs.setStatus("Loaded: " + filepath.Base(path))
+		gs.finishLoading(true)
 	})
 }
 
@@ -60,22 +63,12 @@ func (gs *gifEditorState) invalidateFrames() {
 func (gs *gifEditorState) scheduleAutoConvert() {
 	gs.invalidateFrames() // Compile can run before the debounce timer fires.
 	gs.scheduleEstimate() // at once: the estimate's ROM is no longer the one to compile
-	gs.autoTimerMu.Lock()
-	defer gs.autoTimerMu.Unlock()
-	if gs.autoTimer != nil {
-		gs.autoTimer.Stop()
-	}
-	gs.autoTimer = time.AfterFunc(120*time.Millisecond, func() {
-		uiDo(func() {
-			if len(gs.srcFrames) > 0 {
-				gs.showFrame(gs.currentFrame)
-				gs.scheduleEstimate()
-			}
-		})
-	})
 }
 
 func (gs *gifEditorState) frameDelay(i int) time.Duration {
+	if gs.videoMode && gs.targetFPS > 0 {
+		return max(16*time.Millisecond, time.Duration(math.Round(1000/gs.targetFPS))*time.Millisecond)
+	}
 	delay := 10
 	if i < len(gs.delays) && gs.delays[i] > 0 {
 		delay = gs.delays[i]
@@ -120,42 +113,77 @@ func (gs *gifEditorState) startPlay() {
 	})
 }
 
+// Publish the loaded source before consuming the pending click. A failed
+// reload must never silently export the old clip.
+func (gs *gifEditorState) finishLoading(ok bool) {
+	gs.loading.Store(false)
+	if !ok && gs.videoMode && gs.fpsSelect != nil {
+		gs.fpsSelect.SetText(fmt.Sprintf("%g fps", gs.targetFPS))
+		gs.scheduleEstimate()
+	}
+	if !gs.compilePending {
+		return
+	}
+	gs.compilePending = false
+	if ok {
+		gs.doCompile()
+	} else if len(gs.srcFrames) > 0 {
+		gs.compileBtn.Enable()
+	}
+}
+
 func (gs *gifEditorState) doCompile() {
+	if gs.busy.Load() || gs.compilePending {
+		return
+	}
+	if gs.videoMode && !gs.loading.Load() && gs.videoSrcPath != "" && gs.fpsSelect != nil {
+		gs.applyFPS(gs.fpsSelect.Text)
+	}
+	if gs.loading.Load() {
+		gs.compilePending = true
+		gs.compileBtn.Disable()
+		gs.setStatus("Compilation queued until the frames are ready.")
+		return
+	}
 	if len(gs.srcFrames) == 0 {
 		gs.setStatus("Open a " + gs.kind() + " first.")
 		return
 	}
 	src, cfg, cached, gen := gs.srcFrames, gs.cfg, gs.procFrames, gs.procGen
-	fps, audio := gs.encodeParams()
-	delays := gs.delays
-	mode := gs.overflow
-	videoMode, videoPath, videoFPS, srcSize := gs.videoMode, gs.videoSrcPath, gs.targetFPS, gs.srcSize
-	cache, est, fitEst := gs.palCache, gs.estimate, gs.fitEst
-	if cache == nil {
-		cache = video.NewPaletteCache()
+	gs.compileBtn.Disable()
+	gs.stopPlay()
+	gs.setStatus("Compiling ROM…")
+	if gs.estCancel != nil && gs.estimate == nil {
+		gs.waitForEstimate()
+		return
 	}
-
+	enc := gs.encoder()
+	fps, delays, mode := enc.fps, enc.delays, enc.mode
+	videoMode, videoPath, srcSize := gs.videoMode, gs.videoSrcPath, gs.srcSize
+	est := gs.estimate
 	gs.cancelEstimate()
+	estGen := gs.estGen
+	if est == nil {
+		gs.estimateLbl.SetText("Compiling…")
+	}
 	runJob(&gs.busy, gs.setStatus, func() {
-		defer uiDo(gs.scheduleEstimate)
-		// The encode is deterministic: when the live estimate already made
-		// this ROM, the compile only writes it.
-		var res video.Result
-		quality, ready := cfg.Quality, false
-		switch {
-		case (cfg.VideoCodec.IsTVP() || mode == overflowQuality) && fitEst != nil && fitEst.MaxMB == cfg.MaxVideoMB:
-			res, quality, ready = fitEst.Result, fitEst.Quality, true
-		case mode != overflowQuality && est != nil:
-			res, ready = est.ROM(cfg.MaxVideoMB)
-		}
-		if !ready {
+		defer uiDo(func() {
+			gs.compileBtn.Enable()
+			if gs.estGen != estGen || est == nil {
+				gs.scheduleEstimate()
+				return
+			}
+			gs.estimate = est
+			gs.refreshEstimate()
+		})
+		if est == nil {
 			prog := newCancelableProgressDialog(gs.win, "Compiling "+gs.kind())
 			defer prog.close()
 			frames := cached
 			if frames == nil {
 				var err error
 				pcb := prog.phase(0, 0.4, "Preprocessing")
-				if frames, err = prepareFrames(prog.ctx, videoMode, videoPath, videoFPS, srcSize, src, cfg, pcb); err != nil {
+				if frames, err = prepareFrames(prog.ctx, videoMode, videoPath, fps, srcSize, src, cfg, pcb); err != nil {
 					gs.compileFailed("Frame error: ", err)
 					return
 				}
@@ -166,50 +194,29 @@ func (gs *gifEditorState) doCompile() {
 				gs.compileFailed("Frame error: ", err)
 				return
 			}
-			if mode == overflowSplit && videoMode && !cfg.VideoCodec.IsTVP() {
-				gs.compileParts(cfg, frames, audio, fps, prog)
-				return
+			encodeProgress := func(done, total int) {
+				if total > 0 {
+					prog.set(0.4+0.6*float64(done)/float64(total), progressText("Encoding", done, total, enc.stages()))
+				}
 			}
-			if !videoMode {
-				if cfg.VideoCodec.IsTVP() {
-					label := "Encoding TVP"
-					if cfg.VideoCodec.IsDMG() {
-						label = "Encoding TVP DMG"
-					}
-					res, err = video.BuildTVPGIF(prog.ctx, frames, delays, cfg, mode == overflowQuality, prog.phase(0.4, 1, label))
-					if err == nil {
-						quality = res.Quality
-					}
-				} else if mode == overflowQuality {
-					res, quality, err = video.BuildGIFFit(prog.ctx, frames, delays, cfg.MaxVideoMB, cache, prog.phase(0.4, 1.0, "Fitting"))
-				} else {
-					res, err = video.BuildGIF(prog.ctx, frames, delays, quality, cfg.MaxVideoMB, prog.fitPhase(0.4, 1.0, false))
-				}
-			} else if cfg.VideoCodec.IsTVP() {
-				label := "Encoding TVP"
-				if cfg.VideoCodec.IsDMG() {
-					label = "Encoding TVP DMG"
-				}
-				res, err = video.BuildTVP(prog.ctx, frames, audio, fps, cfg, mode == overflowQuality, prog.phase(0.4, 1, label))
-				if err == nil {
-					quality = res.Quality
-				}
-			} else if mode == overflowQuality {
-				res, quality, err = video.BuildROMFit(prog.ctx, frames, audio, fps, cfg.MaxVideoMB, cache, nil, prog.phase(0.4, 1.0, "Fitting"))
-			} else {
-				res, err = video.BuildTrimmed(prog.ctx, frames, audio, fps, quality, cfg.MaxVideoMB, prog.fitPhase(0.4, 1.0, false))
-			}
+			result, err := enc.build(prog.ctx, frames, encodeProgress, prog.fitPhase(0.4, 1, mode == overflowSplit))
 			if err != nil {
 				gs.compileFailed("Video error: ", err)
 				return
 			}
+			est = result
 		}
+		if len(est.parts) > 0 {
+			gs.writeParts(cfg, est.parts, fps)
+			return
+		}
+		res, quality := est.Result, est.quality
 		if err := video.WriteROM(cfg.OutputDir, cfg.Name, res.ROM); err != nil {
 			gs.compileFailed("Video error: ", err)
 			return
 		}
 		qualityText := fmt.Sprintf("quality %d %%", video.PercentFromQuality(quality))
-		if mode == overflowQuality {
+		if mode == overflowQuality && !cfg.VideoCodec.IsTVP() {
 			qualityText = "average " + qualityText
 		}
 		unit := "frames"
@@ -252,6 +259,7 @@ func prepareFrames(ctx context.Context, videoMode bool, videoPath string, videoF
 		}
 		return video.ExtractGBFrames(ctx, videoPath, videoFPS, cfg, srcSize, progress)
 	}
+	cfg.VideoContrast, cfg.VideoSharpness = 0, 0
 	return video.ProcessFrames(ctx, src, cfg, progress)
 }
 
@@ -294,14 +302,7 @@ func (gs *gifEditorState) keepFrames(frames []image.Image, gen int) {
 	})
 }
 
-// compileParts (background goroutine) splits the clip into ROMs that each fit
-// Max ROM: name_part1.gbc, name_part2.gbc…, or name.gbc when one is enough.
-func (gs *gifEditorState) compileParts(cfg core.ConvertConfig, frames []image.Image, audio []byte, fps float64, prog *progressDialog) {
-	parts, err := video.BuildParts(prog.ctx, frames, audio, fps, cfg.Quality, cfg.MaxVideoMB, prog.fitPhase(0.4, 1.0, true))
-	if err != nil {
-		gs.compileFailed("Video error: ", err)
-		return
-	}
+func (gs *gifEditorState) writeParts(cfg core.ConvertConfig, parts []video.Part, fps float64) {
 	names := make([]string, len(parts))
 	for i, p := range parts {
 		names[i] = cfg.Name
@@ -320,7 +321,7 @@ func (gs *gifEditorState) compileParts(cfg core.ConvertConfig, frames []image.Im
 		return
 	}
 	gs.setStatus(fmt.Sprintf("%d ROMs → %s/%s_part1…%d.gbc  (%d frames, quality %d %%)",
-		len(parts), cfg.OutputDir, cfg.Name, len(parts), len(frames), pct))
+		len(parts), cfg.OutputDir, cfg.Name, len(parts), parts[len(parts)-1].FirstFrame+parts[len(parts)-1].FramesUsed, pct))
 	msg := fmt.Sprintf("The clip was split into %d ROMs:\n\n", len(parts))
 	for i, p := range parts {
 		msg += fmt.Sprintf("%s.gbc — %.1f–%.1f s (%d frames, %d banks)\n", names[i],
@@ -338,9 +339,10 @@ func (gs *gifEditorState) loadVideo(path string) {
 	var fps float64
 	uiDoAndWait(func() {
 		if v, ok := parseFPSInput(gs.fpsSelect.Text); ok {
-			gs.targetFPS = v
+			fps = v
+		} else {
+			fps = gs.targetFPS
 		}
-		fps = gs.targetFPS
 	})
 	dur, err := ffmpeg.ProbeDuration(path)
 	if err != nil || dur <= longVideoSeconds {
@@ -368,26 +370,31 @@ func (gs *gifEditorState) loadVideo(path string) {
 // also audio, at the given frame rate. With fresh=false (frame-rate change)
 // the crop, name and audio are kept.
 func (gs *gifEditorState) decodeVideo(path string, fresh bool, fps float64) {
-	if !gs.loading.CompareAndSwap(false, true) {
+	if fresh && !gs.loading.CompareAndSwap(false, true) {
 		gs.setStatus("Still loading the previous video…")
 		return
 	}
-	defer gs.loading.Store(false)
 
 	if fresh {
 		if sf, err := ffmpeg.ProbeFPS(path); err == nil && sf > 0 && fps > sf {
 			fps = max(1, sf)
 		}
 	}
-	prog := newProgressDialog(gs.win, "Loading video")
-	defer prog.close()
-	prog.set(0, fmt.Sprintf("Extracting frames @ %g fps…", fps))
+	// A modal dialog opened by FPS FocusLost would intercept the mouse-up
+	// of the very click that moved focus to Compile.
+	var prog *progressDialog
+	if fresh {
+		prog = newProgressDialog(gs.win, "Loading video")
+		defer prog.close()
+		prog.set(0, fmt.Sprintf("Extracting frames @ %g fps…", fps))
+	}
 	frames, srcSize, err := video.ExtractPreview(path, fps, func(done, total int) {
-		if total > 0 {
+		if prog != nil && total > 0 {
 			prog.set(0.9*float64(done)/float64(total), fmt.Sprintf("Decoding frames %d / %d…", done, total))
 		}
 	})
 	if err != nil {
+		uiDo(func() { gs.finishLoading(false) })
 		gs.compileFailed("Video error: ", err)
 		return
 	}
@@ -398,8 +405,12 @@ func (gs *gifEditorState) decodeVideo(path string, fresh bool, fps float64) {
 	}
 
 	uiDo(func() {
+		gs.videoMode = true
 		gs.videoSrcPath = path
 		gs.targetFPS = fps
+		if gs.syncSourceUI != nil {
+			gs.syncSourceUI()
+		}
 		label := fmt.Sprintf("%g fps", fps)
 		if fresh {
 			options := make([]string, 0, len(video.FPSPresets)+1)
@@ -425,5 +436,6 @@ func (gs *gifEditorState) decodeVideo(path string, fresh bool, fps float64) {
 			aud = fmt.Sprintf("%d KB audio", len(gs.audioPCM)/1024)
 		}
 		gs.setStatus(fmt.Sprintf("Loaded: %s — %d frames @ %g fps, %s", filepath.Base(path), len(frames), fps, aud))
+		gs.finishLoading(true)
 	})
 }

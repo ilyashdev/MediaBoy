@@ -113,16 +113,9 @@ func buildPixelArtTab(s *appState) fyne.CanvasObject {
 	))
 
 	// Target resolution
-	paOutputLabel := widget.NewLabel("")
-	updatePAOutput := func() {
-		sc := s.cfg.OutputScale
-		if sc < 1 {
-			sc = 1
-		}
-		paOutputLabel.SetText(fmt.Sprintf("Saved PNG: %d×%d px", s.cfg.TargetW*sc, s.cfg.TargetH*sc))
-	}
+	s.pngSize = widget.NewLabel("PNG size shown after preview")
+	s.pngSize.Wrapping = fyne.TextWrapWord
 	sizeChanged := func() {
-		updatePAOutput()
 		s.scheduleAutoConvert()
 	}
 
@@ -236,7 +229,6 @@ func buildPixelArtTab(s *appState) fyne.CanvasObject {
 		presetsSelect.ClearSelected()
 		presetsSelect.Refresh()
 	}
-	updatePAOutput()
 
 	sizeSec := newSection("Target Resolution", container.NewVBox(
 		widget.NewForm(
@@ -246,7 +238,7 @@ func buildPixelArtTab(s *appState) fyne.CanvasObject {
 		linkCheck,
 		presetsSelect,
 		widget.NewForm(widget.NewFormItem("PNG scale", scaleSelect)),
-		paOutputLabel,
+		s.pngSize,
 	))
 
 	// Scaling
@@ -399,15 +391,30 @@ func buildGBTab(s *appState) (fyne.CanvasObject, func()) {
 	nameEntry.SetPlaceHolder("project")
 	nameEntry.OnChanged = func(v string) { s.cfg.Name = core.SanitizeName(v) }
 
+	var syncing bool
 	gbdkEntry := widget.NewEntry()
 	gbdkEntry.SetText(s.cfg.GBDKHome)
 	gbdkEntry.SetPlaceHolder(core.DefaultConfig().GBDKHome)
-	gbdkEntry.OnChanged = func(v string) { s.cfg.GBDKHome = v }
+	gbdkEntry.OnChanged = func(v string) {
+		if syncing {
+			return
+		}
+		s.cfg.GBDKHome = v
+		if app := fyne.CurrentApp(); app != nil {
+			app.Preferences().SetString(prefGBDKHome, v)
+		}
+		if s.music != nil {
+			s.music.cfg.GBDKHome = v
+			if s.music.settingsRefresh != nil {
+				s.music.settingsRefresh()
+			}
+		}
+	}
 
 	outDirEntry := widget.NewEntry()
 	outDirEntry.SetText(s.cfg.OutputDir)
 	outDirEntry.SetPlaceHolder("out")
-	outDirEntry.OnChanged = func(v string) { s.cfg.OutputDir = v }
+	outDirEntry.OnChanged = func(v string) { s.cfg.OutputDir = core.NormalizeOutputDir(v) }
 
 	outputSec := newSection("Output", widget.NewForm(
 		widget.NewFormItem("Name", nameEntry),
@@ -436,9 +443,11 @@ func buildGBTab(s *appState) (fyne.CanvasObject, func()) {
 	actionBox := container.NewVBox(compileBtn, openDirBtn)
 
 	refresh := func() {
+		syncing = true
 		nameEntry.SetText(s.cfg.Name)
 		gbdkEntry.SetText(s.cfg.GBDKHome)
 		outDirEntry.SetText(s.cfg.OutputDir)
+		syncing = false
 		s.refreshCropInfo()
 	}
 	return container.NewBorder(nil, actionBox, nil, nil,
@@ -459,15 +468,27 @@ func scalingFromString(v string) core.ScalingType {
 // snapGBRect snaps a drawn crop to an integer multiple of the GB screen,
 // centred on the drawn area.
 func snapGBRect(drawn image.Rectangle, bounds image.Rectangle) image.Rectangle {
-	if drawn.Empty() {
+	if drawn.Empty() || bounds.Empty() {
 		return drawn
 	}
 	cx := (drawn.Min.X + drawn.Max.X) / 2
 	cy := (drawn.Min.Y + drawn.Max.Y) / 2
-	scale := min(drawn.Dx()/core.ScreenW, drawn.Dy()/core.ScreenH)
-	if scale < 1 {
-		scale = 1
+	var nw, nh int
+	if bounds.Dx() < core.ScreenW || bounds.Dy() < core.ScreenH {
+		nw = min(bounds.Dx(), bounds.Dy()*core.ScreenW/core.ScreenH)
+		if nw < 1 {
+			nw = 1
+		}
+		nh = nw * core.ScreenH / core.ScreenW
+		if nh < 1 {
+			nh = 1
+		}
+	} else {
+		scale := min(drawn.Dx()/core.ScreenW, drawn.Dy()/core.ScreenH)
+		if scale < 1 {
+			scale = 1
+		}
+		nw, nh = core.ScreenW*scale, core.ScreenH*scale
 	}
-	nw, nh := core.ScreenW*scale, core.ScreenH*scale
 	return clampRect(image.Rect(cx-nw/2, cy-nh/2, cx+nw/2, cy+nh/2), bounds)
 }

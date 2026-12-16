@@ -15,7 +15,6 @@
 #define PCM_RATE {{.Rate}}UL
 #define PCM_TMA {{.TMA}}
 #define PCM_BANK_DATA {{.BankData}}UL
-#define PCM_PER_BYTE {{if .DPCM}}2{{else}}1{{end}}
 #define TILE_BAR_PART {{.TileBarPart}}
 #define TILE_BAR_FULL {{.TileBarFull}}
 #define TILE_BAR_EMPTY {{.TileBarEmpty}}
@@ -39,8 +38,8 @@
 // Level tables on their own pages, so the ISR looks them up with l only.
 uint8_t __at(0xD000) lvl_nr50[256];
 uint8_t __at(0xD100) lvl_nr51[256];
-uint8_t __at(0xD200) dpcm_step[16];
-static const uint8_t dpcm_step_rom[16] = { {{range .DPCMSteps}}{{.}},{{end}} };
+uint8_t __at(0xD200) dpcm_step[32];
+static const uint8_t dpcm_step_rom[32] = { {{range .DPCMSteps}}{{.}},{{end}} {{range .MuLaw}}{{.}},{{end}} };
 static const uint8_t lvl_nr50_rom[{{len .NR50}}] = { {{range .NR50}}{{.}},{{end}} };
 static const uint8_t lvl_nr51_rom[{{len .NR51}}] = { {{range .NR51}}{{.}},{{end}} };
 
@@ -62,97 +61,90 @@ volatile uint16_t pcm_bank;
 volatile uint8_t pcm_ended;
 
 {{if .DPCM}}
-// One sample. It first puts out the registers the last interrupt worked out,
-// so every sample goes out the same time after its interrupt whatever path
-// the work takes; then the next sample: the next nibble's step added to
-// pcm_level, a bank switch, or the end. pcm_half holds the second nibble of
-// a byte (| $10), 0 when the next sample needs a new byte.
-volatile uint8_t pcm_level;
-volatile uint8_t pcm_half;
-volatile uint8_t pcm_o50, pcm_o51;
+// Hybrid blocks start at 16-byte boundaries. Header 00 selects steps,
+// 10 absolute levels, FF ends the track. Switch banks during the final
+// low nibble, so the next header always has a full timer period.
+volatile uint8_t pcm_level, pcm_half, pcm_mode;
 void audio_isr(void) __naked {
 __asm
         push af
-        ld a, (_pcm_o50)
-        ldh (0x24), a
-        ld a, (_pcm_o51)
-        ldh (0x25), a
         push hl
+        ld a, (_pcm_level)
+        ld l, a
+        ld h, #0xD0
+        ld a, (hl)
+        ldh (0x24), a
+        inc h
+        ld a, (hl)
+        ldh (0x25), a
         ld a, (_pcm_half)
         or a
         jr nz, 00010$
-00001$:
         ld hl, #_pcm_ptr
         ld a, (hl+)
         ld h, (hl)
         ld l, a
+        and #0x0F
+        jr nz, 00001$
         ld a, (hl+)
-        push de
-        ld e, a
-        and #0xF0
-        cp #0x80
-        jr z, 00002$
+        cp #0xFF
+        jp z, 00003$
+        ld (_pcm_mode), a
+00001$:
         ld a, l
+        inc a
         ld (_pcm_ptr), a
+        jr nz, 00005$
         ld a, h
+        inc a
         ld (_pcm_ptr+1), a
-        ld a, e
-        and #0x0F
-        or #0x10
+00005$:
+        ld a, (hl)
+        ld l, a
+        or #0x80
         ld (_pcm_half), a
-        ld a, e
+        ld a, l
         swap a
-        and #0x0F
-        pop de
         jr 00011$
 00010$:
-        ld l, a
-        ld a, #0x00
-        ld (_pcm_half), a
-        ld a, l
-        and #0x0F
-00011$:
-        ld l, a
-        ld h, #0xD2
-        ld a, (_pcm_level)
-        add a, (hl)
-        ld (_pcm_level), a
-        ld l, a
-        ld h, #0xD0
-        ld a, (hl)
-        ld (_pcm_o50), a
-        inc h
-        ld a, (hl)
-        ld (_pcm_o51), a
-        pop hl
-        pop af
-        reti
-00002$:
-        ld a, e
-        pop de
+        ld a, (_pcm_ptr+1)
         cp #0x80
-        jr nz, 00003$
-        ; 0x80: the next bank
+        jr nz, 00002$
+        ld a, #0x40
+        ld (_pcm_ptr+1), a
         ld hl, #_pcm_bank
         inc (hl)
         jr nz, 00004$
         inc hl
         inc (hl)
-        dec hl
-00004$:
-        ld a, (hl+)
-        push af
-        ld a, (hl)
+        ld a, (hl-)
         ld (0x3000), a
-        pop af
+00004$:
+        ld a, (hl)
         ld (0x2000), a
-        ld a, #0x00
-        ld (_pcm_ptr), a
-        ld a, #0x40
-        ld (_pcm_ptr+1), a
-        jr 00001$
+00002$:
+        ld hl, #_pcm_half
+        ld a, (hl)
+        ld (hl), #0
+00011$:
+        and #0x0F
+        ld l, a
+        ld h, #0xD2
+        ld a, (_pcm_mode)
+        or a
+        jr nz, 00013$
+        ld a, (_pcm_level)
+        add a, (hl)
+        jr 00012$
+00013$:
+        set 4, l
+        ld a, (hl)
+00012$:
+        ld (_pcm_level), a
+        pop hl
+        pop af
+        reti
 00003$:
-        ; the end. Stop the timer interrupt; the main loop moves on.
         ld a, #1
         ld (_pcm_ended), a
         ldh (0xFF), a
@@ -373,11 +365,12 @@ static void audio_start(uint8_t i) {
         pcm_bank = song_pcm_bank[i];
         pcm_ptr = (const uint8_t *)0x4000;
         pcm_ended = 0;
-        pcm_o50 = 0;
-        pcm_o51 = 0;
 {{- if .DPCM}}
         pcm_level = 0;
         pcm_half = 0;
+{{- else}}
+        pcm_o50 = 0;
+        pcm_o51 = 0;
 {{- end}}
     }
     audio_resume();
@@ -520,7 +513,13 @@ static uint16_t elapsed(void) {
         p = (const uint8_t *)pcm_ptr;
     } while (b != pcm_bank);
     uint32_t pos = (uint32_t)(uint16_t)(b - song_pcm_bank[current]) * PCM_BANK_DATA + (uint16_t)((uint16_t)p - 0x4000u);
-    return (uint16_t)(pos * PCM_PER_BYTE / PCM_RATE);
+{{if .DPCM}}
+    // Each full 16 KiB bank contains 1024 groups of 30 samples.
+    pos += (uint16_t)(b - song_pcm_bank[current]);
+    return (uint16_t)((pos >> 4) * 30UL / PCM_RATE);
+{{else}}
+    return (uint16_t)(pos / PCM_RATE);
+{{end}}
 }
 
 // wait_vblank_start waits for LY 144 when the screen is on.
@@ -640,7 +639,7 @@ void main(void) {
         lvl_nr50[k] = lvl_nr50_rom[k];
         lvl_nr51[k] = lvl_nr51_rom[k];
     }
-    for (k = 0; k < 16; k++) dpcm_step[k] = dpcm_step_rom[k];
+    for (k = 0; k < 32; k++) dpcm_step[k] = dpcm_step_rom[k];
     set_bkg_data(FIXED_BASE, FIXED_COUNT, fixed_tiles);
 #if CGB
     set_bkg_palette(7, 1, ui_pal);

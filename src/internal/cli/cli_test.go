@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"slices"
 	"testing"
+
+	"MediaBoy/internal/core"
 )
 
 func TestGIFExportTiming(t *testing.T) {
@@ -107,5 +109,53 @@ func TestChoice(t *testing.T) {
 	}
 	if err := c.Set("cut"); err == nil {
 		t.Error("Set(cut) accepted")
+	}
+}
+
+func TestNearAudioRejected(t *testing.T) {
+	fs, run := newFlagSet(find("video"), io.Discard)
+	if err := fs.Set("codec", "tvp"); err != nil {
+		t.Fatal(err)
+	}
+	if err := fs.Set("near-audio", "true"); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := run(t.Context(), []string{"test.mp4"}).(errUsage); !ok {
+		t.Fatal("expected errUsage for -near-audio without -audio-codec ch3")
+	}
+}
+
+func TestAudioCodecFlags(t *testing.T) {
+	var tvp codecOpts
+	fs := flag.NewFlagSet("video", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	tvp.register(fs, true)
+	if err := fs.Parse([]string{"-codec", "tvp", "-audio-codec", "ch3", "-near-audio"}); err != nil {
+		t.Fatal(err)
+	}
+	cfg := core.DefaultConfig()
+	if _, err := tvp.apply(&cfg, true, false); err != nil {
+		t.Fatalf("unexpected apply error: %v", err)
+	}
+	if cfg.TVPAudio != core.TVPAudioCH3 || !cfg.TVPNearAudio {
+		t.Fatalf("got audio=%v near=%v, want CH3 and true", cfg.TVPAudio, cfg.TVPNearAudio)
+	}
+	if _, err := tvp.apply(&cfg, true, true); err == nil {
+		t.Fatal("expected error for -near-audio with -mute")
+	} else if _, ok := err.(errUsage); !ok {
+		t.Fatalf("expected errUsage, got %T", err)
+	}
+	for _, c := range []string{"gbvp3", "tvp-dmg"} {
+		cfg2 := core.DefaultConfig()
+		tvp.codec = c
+		tvp.nearAud = false
+		if _, err := tvp.apply(&cfg2, true, false); err == nil {
+			t.Fatalf("expected error for -codec %s with -audio-codec ch3", c)
+		} else if _, ok := err.(errUsage); !ok {
+			t.Fatalf("expected errUsage for -codec %s, got %T", c, err)
+		}
+	}
+	if err := fs.Set("audio-codec", "foo"); err == nil {
+		t.Fatal("expected invalid -audio-codec to fail")
 	}
 }

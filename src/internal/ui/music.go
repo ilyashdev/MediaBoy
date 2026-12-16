@@ -38,6 +38,9 @@ type musicState struct {
 
 	settingsRefresh func()
 	sizeLabel       *widget.Label
+	applyAllBtn     *widget.Button
+	customName      bool
+	onGBDKChanged   func(string)
 }
 
 type tappableImage struct {
@@ -68,6 +71,7 @@ func buildMusicEditorContent(win fyne.Window, mainCfg core.ConvertConfig) (fyne.
 		win:      win,
 		selected: -1,
 	}
+	ms.cfg.Name = "music"
 	ms.cfg.Mode = core.ModeCGB
 	return ms.buildUI(), ms
 }
@@ -161,7 +165,7 @@ func (ms *musicState) buildTracksTab() fyne.CanvasObject {
 			}
 		},
 	)
-	applyAllBtn := widget.NewButton("Use this codec for all tracks", func() {
+	ms.applyAllBtn = widget.NewButton("Use this codec for all tracks", func() {
 		if ms.selected < 0 {
 			return
 		}
@@ -169,6 +173,7 @@ func (ms *musicState) buildTracksTab() fyne.CanvasObject {
 		for _, sg := range ms.songs {
 			sg.Codec = c
 		}
+		ms.updateSize()
 		ms.setStatus("Codec applied to all tracks: " + c.String())
 	})
 
@@ -188,8 +193,8 @@ func (ms *musicState) buildTracksTab() fyne.CanvasObject {
 			widget.NewFormItem("Title", ms.titleEntry),
 			widget.NewFormItem("Codec", ms.codecSelect),
 		),
-		applyAllBtn,
-		hintLabel("Click the device preview to set cover art (16×14 tiles)."),
+		ms.applyAllBtn,
+		hintLabel("Drop audio or video to add tracks. Drop an image or click the preview to set cover art."),
 	))
 	ms.setTrackControlsEnabled(false)
 
@@ -201,9 +206,15 @@ func (ms *musicState) setTrackControlsEnabled(on bool) {
 	if on {
 		ms.titleEntry.Enable()
 		ms.codecSelect.Enable()
+		if ms.applyAllBtn != nil {
+			ms.applyAllBtn.Enable()
+		}
 	} else {
 		ms.titleEntry.Disable()
 		ms.codecSelect.Disable()
+		if ms.applyAllBtn != nil {
+			ms.applyAllBtn.Disable()
+		}
 	}
 }
 
@@ -244,6 +255,17 @@ func (ms *musicState) buildExportTab() (fyne.CanvasObject, func()) {
 		rateRadio.Refresh()
 	}
 
+	syncCompileText := func() {
+		if ms.compileBtn == nil {
+			return
+		}
+		if ms.cfg.MusicTarget == core.TargetDMG {
+			ms.compileBtn.SetText("Compile ROM (.gb)")
+		} else {
+			ms.compileBtn.SetText("Compile ROM (.gbc)")
+		}
+	}
+
 	targetRadio := widget.NewRadioGroup(
 		[]string{core.TargetCGBFast.String(), core.TargetDMG.String()},
 		func(v string) {
@@ -252,6 +274,7 @@ func (ms *musicState) buildExportTab() (fyne.CanvasObject, func()) {
 			} else {
 				ms.cfg.MusicTarget = core.TargetCGBFast
 			}
+			syncCompileText()
 			setRates()
 			ms.updatePreview()
 			ms.updateSize()
@@ -265,9 +288,10 @@ func (ms *musicState) buildExportTab() (fyne.CanvasObject, func()) {
 		ms.updateSize()
 	})
 	compressRadio.Required = true
-	compressRadio.SetSelected(compressOn)
 	if ms.cfg.MusicUncompressed {
 		compressRadio.SetSelected(compressOff)
+	} else {
+		compressRadio.SetSelected(compressOn)
 	}
 
 	if ms.cfg.MaxMusicMB <= 0 {
@@ -295,24 +319,45 @@ func (ms *musicState) buildExportTab() (fyne.CanvasObject, func()) {
 	ms.sizeLabel = widget.NewLabel("")
 	ms.sizeLabel.Wrapping = fyne.TextWrapWord
 
+	var syncing bool
 	nameEntry := widget.NewEntry()
 	nameEntry.SetText(ms.cfg.Name)
 	nameEntry.SetPlaceHolder("music")
-	nameEntry.OnChanged = func(v string) { ms.cfg.Name = core.SanitizeName(v) }
+	nameEntry.OnChanged = func(v string) {
+		if syncing {
+			return
+		}
+		if strings.TrimSpace(v) == "" {
+			ms.cfg.Name = "music"
+			ms.customName = false
+			return
+		}
+		ms.cfg.Name = core.SanitizeName(v)
+		ms.customName = true
+	}
 
 	gbdkEntry := widget.NewEntry()
 	gbdkEntry.SetText(ms.cfg.GBDKHome)
 	gbdkEntry.SetPlaceHolder(core.DefaultConfig().GBDKHome)
-	gbdkEntry.OnChanged = func(v string) { ms.cfg.GBDKHome = v }
+	gbdkEntry.OnChanged = func(v string) {
+		if syncing {
+			return
+		}
+		ms.cfg.GBDKHome = v
+		if ms.onGBDKChanged != nil {
+			ms.onGBDKChanged(v)
+		}
+	}
 
 	outDirEntry := widget.NewEntry()
 	outDirEntry.SetText(ms.cfg.OutputDir)
 	outDirEntry.SetPlaceHolder("out")
-	outDirEntry.OnChanged = func(v string) { ms.cfg.OutputDir = v }
+	outDirEntry.OnChanged = func(v string) { ms.cfg.OutputDir = core.NormalizeOutputDir(v) }
 
 	ms.compileBtn = widget.NewButtonWithIcon("Compile ROM (.gbc)", theme.MediaPlayIcon(), func() { ms.doCompile() })
 	ms.compileBtn.Importance = widget.HighImportance
 	ms.compileBtn.Disable()
+	syncCompileText()
 	actionBox := container.NewVBox(
 		ms.compileBtn,
 		widget.NewButtonWithIcon("Open output folder", theme.FolderIcon(), func() { openOutputFolder(ms.cfg.OutputDir) }),
@@ -342,10 +387,13 @@ func (ms *musicState) buildExportTab() (fyne.CanvasObject, func()) {
 	)
 
 	refresh := func() {
+		syncing = true
 		nameEntry.SetText(ms.cfg.Name)
 		gbdkEntry.SetText(ms.cfg.GBDKHome)
 		outDirEntry.SetText(ms.cfg.OutputDir)
+		syncing = false
 	}
+	ms.updateSize()
 	return container.NewBorder(nil, actionBox, nil, nil, column), refresh
 }
 
@@ -358,10 +406,13 @@ func (ms *musicState) removeAt(i int) {
 	case ms.selected == i:
 		ms.selected = -1
 		ms.songList.UnselectAll()
+		ms.titleEntry.SetText("")
+		ms.codecSelect.ClearSelected()
 		ms.setTrackControlsEnabled(false)
 		ms.updatePreview()
 	case ms.selected > i:
 		ms.selected--
+		ms.songList.Select(ms.selected)
 	}
 	ms.songList.Refresh()
 	if len(ms.songs) == 0 {
@@ -387,6 +438,14 @@ func (ms *musicState) selectSong(i int) {
 
 func (ms *musicState) step(d int) {
 	if len(ms.songs) == 0 {
+		return
+	}
+	if ms.selected < 0 {
+		if d < 0 {
+			ms.songList.Select(len(ms.songs) - 1)
+		} else {
+			ms.songList.Select(0)
+		}
 		return
 	}
 	n := ((ms.selected+d)%len(ms.songs) + len(ms.songs)) % len(ms.songs)
@@ -443,8 +502,16 @@ func (ms *musicState) addSongPath(path string) {
 	}
 	uiDo(func() {
 		ms.songs = append(ms.songs, sg)
+		if len(ms.songs) == 1 && !ms.customName {
+			ms.cfg.Name = core.NameFromPath(path)
+			if ms.settingsRefresh != nil {
+				ms.settingsRefresh()
+			}
+		}
 		ms.songList.Refresh()
-		ms.compileBtn.Enable()
+		if !ms.busy.Load() {
+			ms.compileBtn.Enable()
+		}
 		ms.songList.Select(len(ms.songs) - 1)
 		ms.updateSize()
 		ms.setStatus(fmt.Sprintf("Added: %s  (%d track(s))", sg.DisplayTitle(), len(ms.songs)))
@@ -482,7 +549,15 @@ func (ms *musicState) doCompile() {
 		ms.setStatus("Add at least one song.")
 		return
 	}
-	songs := append([]*core.Song(nil), ms.songs...)
+	if ms.busy.Load() {
+		return
+	}
+	ms.compileBtn.Disable()
+	songs := make([]*core.Song, len(ms.songs))
+	for i, sg := range ms.songs {
+		song := *sg
+		songs[i] = &song
+	}
 	cfg := ms.cfg
 	cfg.HiColor = false
 	if cfg.MusicTarget == core.TargetDMG {
@@ -497,7 +572,12 @@ func (ms *musicState) doCompile() {
 			ms.progress.SetValue(0)
 			ms.progress.Show()
 		})
-		defer uiDo(ms.progress.Hide)
+		defer uiDo(func() {
+			ms.progress.Hide()
+			if len(ms.songs) > 0 {
+				ms.compileBtn.Enable()
+			}
+		})
 
 		ms.setStatus("Encoding music project…")
 		res, err := music.Build(cfg, songs, ms.setStatus, func(done, total int) {
@@ -537,8 +617,8 @@ func rateLabel(r int, rates []int) string {
 }
 
 const (
-	compressOn  = "DPCM 4-bit — half the size (recommended)"
-	compressOff = "Off — 8-bit, a little clearer"
+	compressOn  = "Hybrid · DPCM / μ-law"
+	compressOff = "PCM · one byte per sample"
 )
 
 var musicOverflowLabels = []string{"Trim the playlist", "Fit by lowering the sample rate", "Split into several ROMs"}
@@ -554,27 +634,35 @@ func (ms *musicState) updateSize() {
 	if ms.sizeLabel == nil {
 		return
 	}
+	if len(ms.songs) == 0 {
+		ms.sizeLabel.SetText("Add songs to see the estimated ROM size.")
+		return
+	}
 	total, unknown := 0.0, 0
+	banks := 2 + len(ms.songs)
+	other := false
 	for _, sg := range ms.songs {
 		if sg.Codec != core.CodecPCM {
+			other = true
 			continue
 		}
 		if sg.Seconds <= 0 {
 			unknown++
+			continue
 		}
 		total += sg.Seconds
+		banks += music.PCMTrackBanks(sg.Seconds, ms.cfg.PCMRate, !ms.cfg.MusicUncompressed)
 	}
-	perSample := 1.0
-	if !ms.cfg.MusicUncompressed {
-		perSample = 0.5
-	}
-	mb := total * float64(ms.cfg.PCMRate) * perSample / (1 << 20)
+	mb := float64(banks) / 64
 	maxMB := max(ms.cfg.MaxMusicMB, 1)
-	text := fmt.Sprintf("%d:%02d of audio ≈ %.1f MB of %d MB", int(total)/60, int(total)%60, mb, maxMB)
+	text := fmt.Sprintf("%d:%02d PCM · %.2f MB of %d MB", int(total)/60, int(total)%60, mb, maxMB)
+	if other {
+		text += " · excludes chiptune data"
+	}
 	if unknown > 0 {
 		text += fmt.Sprintf(" (%d track(s) of unknown length)", unknown)
 	}
-	if mb > float64(maxMB)*0.97 {
+	if mb > float64(maxMB) {
 		text += " — too long: " + strings.ToLower(musicOverflowLabels[ms.cfg.MusicOverflow][:1]) + musicOverflowLabels[ms.cfg.MusicOverflow][1:]
 	}
 	ms.sizeLabel.SetText(text)

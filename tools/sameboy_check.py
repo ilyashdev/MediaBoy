@@ -15,7 +15,7 @@ class Variable(C.Structure):
     _fields_ = [('key', C.c_char_p), ('value', C.c_char_p)]
 
 
-def run(library, rom, count, output, dmg=False, capture=None):
+def run(library, rom, count, output, dmg=False, capture=None, capture_audio=None):
     core = C.CDLL(str(Path(library).resolve()))
     callbacks = []
     options = {}
@@ -57,6 +57,8 @@ def run(library, rom, count, output, dmg=False, capture=None):
     def audio(data, n):
         nonlocal samples
         samples += n
+        if capture_audio is not None:
+            capture_audio(C.string_at(data, n * 4))
         return n
 
     quantize = bytes(i >> 3 for i in range(256))

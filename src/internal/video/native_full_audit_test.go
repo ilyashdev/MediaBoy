@@ -21,9 +21,12 @@ func auditPalette(f *simFrame, y int) [32][3]int {
 		return f.palette[min(1, y/64)]
 	}
 	p := f.palette[0]
-	for g, line := range f.splitAt {
-		if y >= int(line) {
-			copy(p[g*4:g*4+4], f.palette[1][g*4:g*4+4])
+	for _, w := range f.raster {
+		if y >= 16+int(w[0]&120) {
+			g := int(w[0] & 7)
+			for j := range 4 {
+				p[g*4+j] = color555(w[1+2*j:])
+			}
 		}
 	}
 	return p

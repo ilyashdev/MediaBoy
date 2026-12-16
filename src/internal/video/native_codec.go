@@ -57,7 +57,12 @@ func planeTile(t probeTile, xor bool) []byte {
 	return out
 }
 
-func (c *rowCodes) best(t probeTile) (byte, []byte, int) {
+type tileEncoding struct {
+	data   []byte
+	cycles int
+}
+
+func (c *rowCodes) choices(t probeTile) [4]tileEncoding {
 	rows := make([]byte, 1, 17)
 	hits := 0
 	for i := range 8 {
@@ -71,19 +76,35 @@ func (c *rowCodes) best(t probeTile) (byte, []byte, int) {
 		}
 	}
 	// Conservative M-cycle charges include dispatch and group overhead.
-	mode, data, cost := byte(0), t[:], 180
-	if len(rows) < len(data) {
-		mode, data, cost = 1, rows, 220+16*hits
+	out := [4]tileEncoding{{t[:], 120}, {rows, 220 + 16*hits}}
+	for m := 2; m <= 3; m++ {
+		pb := planeTile(t, m == 3)
+		out[m] = tileEncoding{pb, 265 + 5*(len(pb)-2)}
 	}
-	for _, m := range []byte{2, 3} {
-		if pb := planeTile(t, m == 3); len(pb) < len(data) {
-			mode, data, cost = m, pb, 265+5*(len(pb)-2)
-		}
-	}
-	return mode, data, cost
+	return out
 }
 
+func (c *rowCodes) best(t probeTile) (byte, []byte, int) {
+	options := c.choices(t)
+	mode := 0
+	for m, x := range options {
+		if len(x.data) < len(options[mode].data) {
+			mode = m
+		}
+	}
+	return byte(mode), options[mode].data, options[mode].cycles
+}
+
+const (
+	nativeDPCMCycleBudget = 11000
+	nativeCH3CycleBudget  = 22000
+)
+
 func (c *rowCodes) encode(tiles []probeTile) (byte, []byte) {
+	return c.encodeBudget(tiles, nativeDPCMCycleBudget)
+}
+
+func (c *rowCodes) encodeBudget(tiles []probeTile, budget int) (byte, []byte) {
 	raw := make([]byte, 0, 16*len(tiles))
 	packed := make([]byte, 0, cap(raw))
 	at, cost := 0, 0
@@ -94,9 +115,9 @@ func (c *rowCodes) encode(tiles []probeTile) (byte, []byte) {
 			packed = append(packed, 0)
 		}
 		mode, data, cycles := c.best(t)
-		// Reserve time for CH3 and Sync. Fall back per tile before the deadline.
-		if cost+cycles+180*(len(tiles)-i-1) > 29000 {
-			mode, data, cycles = 0, t[:], 180
+		// Reserve time for audio, Sync, and raster interrupts.
+		if cost+cycles+120*(len(tiles)-i-1) > budget {
+			mode, data, cycles = 0, t[:], 120
 		}
 		cost += cycles
 		packed[at] |= mode << (2 * (i % 4))

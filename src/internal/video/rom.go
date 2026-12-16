@@ -9,6 +9,8 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+
+	"MediaBoy/internal/core"
 )
 
 // player is the GBVP3 player ROM, assembled from player/video3.asm.
@@ -140,6 +142,7 @@ func ROMExtension(rom []byte) string {
 
 // WriteROM chooses the file extension from the cartridge header.
 func WriteROM(dir, name string, rom []byte) error {
+	dir = core.NormalizeOutputDir(dir)
 	if abs, e := filepath.Abs(dir); e == nil {
 		dir = abs
 	}

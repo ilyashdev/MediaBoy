@@ -262,6 +262,9 @@ func enforceGB169(r image.Rectangle) image.Rectangle {
 }
 
 func clampRect(r, bounds image.Rectangle) image.Rectangle {
+	if r.Dx() >= bounds.Dx() || r.Dy() >= bounds.Dy() {
+		return r.Intersect(bounds)
+	}
 	dx, dy := 0, 0
 	if r.Min.X < bounds.Min.X {
 		dx = bounds.Min.X - r.Min.X
@@ -275,7 +278,7 @@ func clampRect(r, bounds image.Rectangle) image.Rectangle {
 	if r.Max.Y > bounds.Max.Y {
 		dy = bounds.Max.Y - r.Max.Y
 	}
-	return r.Add(image.Pt(dx, dy))
+	return r.Add(image.Pt(dx, dy)).Intersect(bounds)
 }
 
 func (w *CropWidget) MinSize() fyne.Size {
@@ -355,7 +358,11 @@ func (r *cropRenderer) layoutOverlay() {
 		for _, h := range r.handles {
 			h.Hide()
 		}
-		r.label.Show()
+		if w.SrcImage == nil {
+			r.label.Show()
+		} else {
+			r.label.Hide()
+		}
 		return
 	}
 	r.label.Hide()
@@ -397,8 +404,8 @@ func (r *cropRenderer) MinSize() fyne.Size { return fyne.NewSize(320, 240) }
 
 func (r *cropRenderer) Refresh() {
 	r.label.Text = r.w.Placeholder
+	r.bg.Image = r.w.SrcImage
 	if r.w.SrcImage != nil {
-		r.bg.Image = r.w.SrcImage
 		r.label.Hide()
 	} else {
 		r.label.Show()

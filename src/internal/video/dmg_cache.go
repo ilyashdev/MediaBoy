@@ -26,11 +26,18 @@ func (p dmgCachePlan) packetSize(ticks int) int {
 // When ROM space is tight, trade part of the private upload for entries
 // reusable by both pages. Otherwise keep the original private-only plan.
 func dmgCacheBudget(n, total int, boundary func(int) int, limit int, sound bool) dmgCachePlan {
-	maxTicks := 0
+	maxTicks, usable := 0, 0
 	for i := range n {
-		maxTicks = max(maxTicks, boundary(i+1)-boundary(i))
+		ticks := boundary(i+1) - boundary(i)
+		maxTicks = max(maxTicks, ticks)
+		if ticks >= 4 {
+			usable++
+		}
 	}
-	if n < 2 || total < 4*n || maxTicks < 4 {
+	// 15 fps mixes three- and four-refresh packets. Capacity is enforced
+	// per packet. Keep the static dictionary if most packets cannot
+	// refresh it (e.g. just one spare refresh from rounding at 24 fps).
+	if n < 2 || total <= 3*n || usable*2 < n {
 		return dmgCachePlan{}
 	}
 	plan := dmgCachePlan{private: 128, overhead: 4, end: 16384}
@@ -145,7 +152,7 @@ func (c *dmgCache) improve(pic *dmgImage, frame *dmgFrame, page []dmgPattern, lo
 	var ids [360]byte
 	for k, ref := range frame.refs {
 		if ref >= 0 {
-			weight[ref]++
+			weight[ref] += 8 + int(frame.hold[k])
 			ids[ref] = pic.ids[k]
 		}
 	}

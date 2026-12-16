@@ -405,6 +405,12 @@ func (p *playerCPU) step() int {
 	case 0xC9:
 		p.pc = p.pop()
 		return 4
+	case 0xC0, 0xC8, 0xD0, 0xD8: // ret cc
+		if p.cond(op >> 3 & 3) {
+			p.pc = p.pop()
+			return 5
+		}
+		return 2
 	case 0x09, 0x19, 0x29: // add hl, bc/de/hl
 		v := p.bc()
 		if op == 0x19 {
@@ -503,6 +509,13 @@ func (p *playerCPU) step() int {
 			v := p.r8(r)
 			p.f = (v & 1) << 4
 			v = uint8(int8(v) >> 1)
+			p.zero(v)
+			p.setR8(r, v)
+			return cost(2, 4, r)
+		case cb&0xF8 == 0x30: // swap
+			v := p.r8(r)
+			v = v>>4 | v<<4
+			p.f = 0
 			p.zero(v)
 			p.setR8(r, v)
 			return cost(2, 4, r)

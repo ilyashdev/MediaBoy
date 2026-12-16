@@ -44,7 +44,9 @@ func (s *appState) applyGBDKHome(home string) {
 	}
 	if s.music != nil {
 		s.music.cfg.GBDKHome = home
-		s.music.settingsRefresh()
+		if s.music.settingsRefresh != nil {
+			s.music.settingsRefresh()
+		}
 	}
 }
 
@@ -66,7 +68,7 @@ func (s *appState) showDepsDialog(st deps.Status) {
 	var d dialog.Dialog
 
 	body := container.NewVBox(newTile(container.NewVBox(
-		depRow(st.HaveGBDK(), "GBDK-2020", "Game Boy C compiler (SDCC + lcc), builds every ROM", st.GBDKHome),
+		depRow(st.HaveGBDK(), "GBDK-2020", "Game Boy C compiler (SDCC + lcc), builds HiColor image, gallery, and music ROMs", st.GBDKHome),
 		depRow(st.FFmpeg != "", "ffmpeg", "decodes video and PCM music", st.FFmpeg),
 		depRow(st.FFprobe != "", "ffprobe", "reads video frame rate and length", st.FFprobe),
 	)))

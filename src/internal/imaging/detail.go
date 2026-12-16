@@ -21,19 +21,53 @@ func EnhanceFrame(frame image.Image, picture image.Rectangle, contrast, sharpnes
 	draw.Draw(out, picture, frame, picture.Min, draw.Src)
 	var luma [core.ScreenH][core.ScreenW]int
 	var curve [256]int
-	gain := float64(contrast) / 100
-	for y := range curve {
-		t := (float64(y) - 127.5) / 127.5
-		// Monotonic even at maximum contrast, with fixed black and white
-		// and a smooth roll-off in deep shadows and bright highlights.
-		f := 127.5 * gain * t * (1 - t*t) / (1 + gain*t*t)
-		f *= 1 - 0.5*math.Abs(t)
-		curve[y] = int(math.Round(f))
-	}
+	loCnt, hiCnt := 0, 0
 	for y := picture.Min.Y; y < picture.Max.Y; y++ {
 		for x := picture.Min.X; x < picture.Max.X; x++ {
 			p := out.Pix[y*out.Stride+4*x:]
-			luma[y][x] = (77*int(p[0]) + 150*int(p[1]) + 29*int(p[2]) + 128) >> 8
+			l := (77*int(p[0]) + 150*int(p[1]) + 29*int(p[2]) + 128) >> 8
+			luma[y][x] = l
+			if l <= 32 {
+				loCnt++
+			} else if l >= 224 {
+				hiCnt++
+			}
+		}
+	}
+	if contrast > 0 {
+		n := max(1, picture.Dx()*picture.Dy())
+		loPct := loCnt * 100 / n
+		hiPct := hiCnt * 100 / n
+		gain := float64(contrast) / 100
+		var tone [256]int
+		tone[0], tone[255] = 0, 255
+		for y := 1; y < 255; y++ {
+			t := (float64(y) - 127.5) / 127.5
+			// Monotonic even at maximum contrast, with fixed black and white
+			// and a smooth roll-off in deep shadows and bright highlights.
+			f := 127.5 * gain * t * (1 - t*t) / (1 + gain*t*t)
+			f *= 1 - 0.5*math.Abs(t)
+			if t < 0 && loPct > 15 {
+				f *= max(0.0, 1.0-float64(loPct-15)/35.0)
+			}
+			if t > 0 && hiPct > 15 {
+				f *= max(0.0, 1.0-float64(hiPct-15)/35.0)
+			}
+			deltaY := f
+			if hiPct > 15 && y > 140 {
+				u := float64(y-140) / 115.0
+				hiK := min(1.0, float64(hiPct-15)/40.0) * min(1.0, 0.5+0.5*gain)
+				deltaY -= 16.0 * hiK * u * (1.0 - u) * 4.0
+			}
+			if loPct > 25 && hiPct < 20 && y < 128 {
+				u := float64(y) / 128.0
+				loK := min(1.0, float64(loPct-25)/40.0) * min(1.0, 0.5+0.5*gain)
+				deltaY += 16.0 * loK * u * (1.0 - u) * (1.0 - u) * 6.75
+			}
+			tone[y] = max(tone[y-1], min(255, int(math.Round(float64(y)+deltaY))))
+		}
+		for y := range curve {
+			curve[y] = tone[y] - y
 		}
 	}
 	for y := picture.Min.Y; y < picture.Max.Y; y++ {
@@ -42,30 +76,37 @@ func EnhanceFrame(frame image.Image, picture image.Rectangle, contrast, sharpnes
 			left, right := max(x-1, picture.Min.X), min(x+1, picture.Max.X-1)
 			v := luma[y][x]
 			a, b, c, d := luma[y][left], luma[y][right], luma[up][x], luma[down][x]
-			// A 3x3 Gaussian residual with a two-level noise floor. Allow
-			// at most four levels of overshoot on an already sharp step.
+			// A 3x3 Gaussian residual with a one-level noise floor. Allow
+			// up to ten levels of overshoot so edges survive RGB555 quantization.
 			blur := (4*v + 2*(a+b+c+d) + luma[up][left] + luma[up][right] + luma[down][left] + luma[down][right] + 8) >> 4
-			detail := max(0, v-blur-2) - max(0, blur-v-2)
-			boost := min(18, max(-18, detail*sharpness/100))
-			boost = min(max(a, b, c, d, v)+4-v, max(min(a, b, c, d, v)-4-v, boost))
+			detail := max(0, v-blur-1) - max(0, blur-v-1)
+			boost := min(24, max(-24, detail*sharpness*3/200))
+			boost = min(max(a, b, c, d, v)+10-v, max(min(a, b, c, d, v)-10-v, boost))
 			p := out.Pix[y*out.Stride+4*x:]
 			hiCh := max(int(p[0]), int(p[1]), int(p[2]))
 			loCh := min(int(p[0]), int(p[1]), int(p[2]))
 			headroom := 255 - hiCh
-			if boost > 0 && hiCh > 200 {
-				boost = boost * headroom / 55
-			} else if boost < 0 && loCh < 55 {
-				boost = boost * loCh / 55
+			if boost > 0 && hiCh > 224 {
+				boost = boost * headroom / 31
+			} else if boost < 0 && loCh < 28 {
+				boost = boost * loCh / 28
 			}
-			delta := curve[v] + boost
-			if delta > headroom {
-				delta = headroom
-			} else if delta < -loCh {
-				delta = -loCh
+			targetV := max(0, min(255, v+curve[v]+boost))
+			if p[0] == p[1] && p[1] == p[2] || v == 0 {
+				p[0], p[1], p[2] = uint8(targetV), uint8(targetV), uint8(targetV)
+				continue
 			}
-			for i := range 3 {
-				p[i] = uint8(max(0, min(255, int(p[i])+delta)))
+			scale := float64(targetV) / float64(v)
+			sr, sg, sb := float64(p[0])*scale, float64(p[1])*scale, float64(p[2])*scale
+			if hi := max(sr, sg, sb); hi > 255.0 && hi > float64(targetV) {
+				t := (hi - 255.0) / (hi - float64(targetV))
+				sr += (float64(targetV) - sr) * t
+				sg += (float64(targetV) - sg) * t
+				sb += (float64(targetV) - sb) * t
 			}
+			p[0] = uint8(max(0, min(255, int(math.Round(sr)))))
+			p[1] = uint8(max(0, min(255, int(math.Round(sg)))))
+			p[2] = uint8(max(0, min(255, int(math.Round(sb)))))
 		}
 	}
 	return out

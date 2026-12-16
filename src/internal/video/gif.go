@@ -123,7 +123,12 @@ func tvpGIFTimeline(frames []image.Image, delays []int, minTicks, maxTicks int) 
 			}
 			selected = append(selected, frame)
 			ticks = append(ticks, step)
-			ends = append(ends, i+1)
+			// A partial hold is not a completed source frame.
+			completed := i
+			if step == rem {
+				completed++
+			}
+			ends = append(ends, completed)
 			units += step
 			rem -= step
 		}
@@ -156,6 +161,7 @@ func BuildTVPGIF(ctx context.Context, frames []image.Image, delays []int, cfg co
 	opts := NativeOptions{
 		V3:          true,
 		DMG:         cfg.VideoCodec.IsDMG(),
+		CH3Audio:    true,
 		NearPalette: cfg.TVPNearPalette,
 		LCD:         cfg.TVPLCD,
 		FitQuality:  fitQuality && !cfg.VideoCodec.IsDMG(),

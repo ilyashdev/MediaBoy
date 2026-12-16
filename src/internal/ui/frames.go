@@ -6,7 +6,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -28,6 +27,7 @@ type gifEditorState struct {
 	win fyne.Window
 
 	videoMode    bool
+	allowVideo   bool
 	targetFPS    float64
 	audioPCM     []byte
 	videoSrcPath string
@@ -44,8 +44,10 @@ type gifEditorState struct {
 	playing      bool
 	playStop     chan struct{}
 
-	busy    atomic.Bool // compiling
-	loading atomic.Bool // decoding a source
+	busy           atomic.Bool // compiling
+	loading        atomic.Bool // decoding a source
+	compilePending bool
+	frameControls  fyne.CanvasObject
 
 	cropWidget     *CropWidget
 	processedView  *canvas.Image
@@ -62,20 +64,24 @@ type gifEditorState struct {
 	cropInfoLbl    *widget.Label
 
 	settingsRefresh func()
+	syncSourceUI    func()
 
-	autoTimer   *time.Timer
-	autoTimerMu sync.Mutex
-
-	qualitySlider *widget.Slider
-	qualityVal    *widget.Label
+	autoDetailCheck *widget.Check
+	muteCheck       *widget.Check
+	qualitySlider   *widget.Slider
+	qualityVal      *widget.Label
 
 	// ROM size estimate, see estimate.go
 	estimateLbl *widget.Label
-	estimate    *video.Estimate    // fixed quality
-	fitEst      *video.FitEstimate // "Lower the quality"
+	estimateBar *widget.ProgressBar
+	estimate    *clipEstimate
 	estGen      int
 	estTimer    *time.Timer
 	estCancel   func()
+	waiting     dialog.Dialog
+	waitLabel   *widget.Label
+	waitBar     *widget.ProgressBar
+	estFraction float64
 	// palCache holds the palette fits of procFrames, shared by every
 	// estimate and compile of them.
 	palCache *video.PaletteCache
@@ -83,16 +89,17 @@ type gifEditorState struct {
 
 func buildFramesEditorContent(win fyne.Window, mainCfg core.ConvertConfig, videoMode bool) (fyne.CanvasObject, *gifEditorState) {
 	gs := &gifEditorState{
-		cfg:       mainCfg,
-		win:       win,
-		videoMode: videoMode,
-		targetFPS: 24,
+		cfg:        mainCfg,
+		win:        win,
+		videoMode:  videoMode,
+		allowVideo: videoMode,
+		targetFPS:  24,
 	}
 	gs.cfg.Mode = core.ModeCGB
-	gs.cfg.VideoCodec = core.CodecTVP
 	gs.cfg.Scaling = core.ScalingBilinear
 	if !videoMode {
 		gs.cfg.VideoContrast, gs.cfg.VideoSharpness = 0, 0
+		gs.cfg.VideoAutoDetail = false
 	}
 	gs.cfg.BilateralEnabled = false
 	gs.cfg.SharpenEnabled = false
@@ -111,6 +118,20 @@ func (gs *gifEditorState) kind() string {
 	return "GIF"
 }
 
+func (gs *gifEditorState) emptyKind() string {
+	if gs.allowVideo {
+		return "video or GIF"
+	}
+	return "GIF"
+}
+
+func (gs *gifEditorState) sectionScope() string {
+	if gs.allowVideo {
+		return "video"
+	}
+	return "gif"
+}
+
 func (gs *gifEditorState) buildUI() fyne.CanvasObject {
 	gs.cropWidget = NewCropWidget(func(r image.Rectangle) {
 		gs.cfg.CropRect = r
@@ -120,9 +141,9 @@ func (gs *gifEditorState) buildUI() fyne.CanvasObject {
 	})
 	gs.inputLbl = secLabel("")
 	gs.applyFitMode()
-	gs.cropWidget.Placeholder = "Open a " + gs.kind() + " to begin"
+	gs.cropWidget.Placeholder = "Open a " + gs.emptyKind() + " to begin"
 
-	gs.infoLbl = statusLabel("No " + gs.kind() + " loaded")
+	gs.infoLbl = statusLabel("No " + gs.emptyKind() + " loaded")
 	gs.frameLabel = widget.NewLabel("")
 	gs.frameLabel.Alignment = fyne.TextAlignTrailing
 
@@ -153,6 +174,8 @@ func (gs *gifEditorState) buildUI() fyne.CanvasObject {
 		fixedWidth(190, gs.frameLabel),
 		gs.frameSlider,
 	)
+	gs.frameControls = frameControls
+	frameControls.Hide()
 	gs.processedView = canvas.NewImageFromImage(nil)
 	gs.processedView.FillMode = canvas.ImageFillContain
 	gs.processedView.ScaleMode = canvas.ImageScalePixels
@@ -170,16 +193,20 @@ func (gs *gifEditorState) buildUI() fyne.CanvasObject {
 		view,
 	))
 
-	openBtn := widget.NewButtonWithIcon("Open "+gs.kind()+"…", theme.FolderOpenIcon(), func() {
-		if gs.videoMode {
-			gs.openVideo()
+	openLabel := "Open GIF…"
+	if gs.allowVideo {
+		openLabel = "Open video or GIF…"
+	}
+	openBtn := widget.NewButtonWithIcon(openLabel, theme.FolderOpenIcon(), func() {
+		if gs.allowVideo {
+			gs.openMedia()
 		} else {
 			gs.openGIF()
 		}
 	})
 	openBtn.Importance = widget.HighImportance
 
-	gs.statusBar = statusLabel("Open a " + gs.kind() + " to begin.")
+	gs.statusBar = statusLabel("Open a " + gs.emptyKind() + " to begin.")
 
 	left := container.NewBorder(openBtn, nil, nil, nil, gs.buildSettingsPanel())
 	mainSplit := container.NewHSplit(left, inputTile)
@@ -227,7 +254,7 @@ func (gs *gifEditorState) buildImageTab() fyne.CanvasObject {
 	} else {
 		fitSelect.SetSelectedIndex(0)
 	}
-	cropSec := newSectionKey(gs.kind(), "Crop", container.NewVBox(
+	cropSec := newSectionKey(gs.sectionScope(), "Crop", container.NewVBox(
 		widget.NewForm(widget.NewFormItem("Fit", fitSelect)),
 		gs.cropInfoLbl,
 		widget.NewButtonWithIcon("Reset crop", theme.ContentUndoIcon(), resetCrop),
@@ -245,7 +272,7 @@ func (gs *gifEditorState) buildImageTab() fyne.CanvasObject {
 	scalingSelect.SetSelectedIndex(int(gs.cfg.Scaling))
 	form := widget.NewForm(widget.NewFormItem("Downscale", scalingSelect))
 
-	if gs.videoMode {
+	if gs.allowVideo {
 		opts := make([]string, len(video.FPSPresets))
 		for i, v := range video.FPSPresets {
 			opts[i] = fmt.Sprintf("%d fps", v)
@@ -261,34 +288,41 @@ func (gs *gifEditorState) buildImageTab() fyne.CanvasObject {
 			}
 		}
 		form.Append("Frame rate", fpsSelect)
-		autoDetail := widget.NewCheck("Adapt contrast and sharpness per frame", nil)
+		autoDetail := widget.NewCheck("Adaptive detail", nil)
 		autoDetail.SetChecked(gs.cfg.VideoAutoDetail)
-		autoDetail.OnChanged = func(v bool) { gs.cfg.VideoAutoDetail = v; gs.scheduleAutoConvert() }
-		form.Append("Auto detail", autoDetail)
-		addControl := func(name string, value *int) {
-			s := widget.NewSlider(0, 100)
-			s.Step = 1
-			s.SetValue(float64(*value))
-			label := widget.NewLabel(strconv.Itoa(*value))
-			s.OnChanged = func(v float64) {
-				*value = int(v)
-				label.SetText(strconv.Itoa(*value))
-				if gs.cfg.VideoAutoDetail {
-					gs.scheduleAutoConvert()
-					return
-				}
-				gs.palCache = video.NewPaletteCache()
-				gs.refreshFrameView()
-				gs.scheduleEstimate()
+		autoDetail.OnChanged = func(v bool) {
+			if gs.cfg.VideoAutoDetail == v {
+				return
 			}
-			form.Append(name, sliderRow(s, label))
+			gs.cfg.VideoAutoDetail = v
+			gs.scheduleAutoConvert()
 		}
-		addControl("Contrast", &gs.cfg.VideoContrast)
-		addControl("Sharpness", &gs.cfg.VideoSharpness)
+		gs.autoDetailCheck = autoDetail
+		form.Append("Detail", autoDetail)
 	}
+	addControl := func(name string, value *int) {
+		s := widget.NewSlider(0, 100)
+		s.Step = 1
+		s.SetValue(float64(*value))
+		label := widget.NewLabel(strconv.Itoa(*value))
+		s.OnChanged = func(v float64) {
+			*value = int(v)
+			label.SetText(strconv.Itoa(*value))
+			if gs.cfg.VideoAutoDetail {
+				gs.scheduleAutoConvert()
+				return
+			}
+			gs.palCache = video.NewPaletteCache()
+			gs.refreshFrameView()
+			gs.scheduleEstimate()
+		}
+		form.Append(name, sliderRow(s, label))
+	}
+	addControl("Contrast", &gs.cfg.VideoContrast)
+	addControl("Sharpness", &gs.cfg.VideoSharpness)
 
-	objs := []fyne.CanvasObject{cropSec.tile, newSectionKey(gs.kind(), "Frames", form).tile}
-	if gs.videoMode {
+	objs := []fyne.CanvasObject{cropSec.tile, newSectionKey(gs.sectionScope(), "Frames", form).tile}
+	if gs.allowVideo {
 		objs = append(objs, hintLabel("Lower frame rates fit longer clips into the ROM."))
 	}
 	return panelColumn(objs...)
@@ -307,20 +341,13 @@ func (gs *gifEditorState) buildExportTab() (fyne.CanvasObject, func()) {
 	}
 	gs.setQuality(gs.cfg.Quality)
 
-	gbvForm := widget.NewForm(widget.NewFormItem("Quality", sliderRow(gs.qualitySlider, gs.qualityVal)))
+	gbvForm := widget.NewForm()
 
-	codecHints := []string{
-		"Default GBC engine. Sharp 160x144 tiles, 4-bit audio, dynamic colors.",
-		"Original Game Boy (4 shades, .gb). Up to 19.9 fps; higher rates are resampled.",
-		"Legacy GBC engine. Supports up to 60 fps and splitting across multiple ROMs.",
-	}
-	if !gs.videoMode {
-		codecHints[0] = "Default GBC engine. Sharp 160x144 tiles, dynamic colors."
-		codecHints[2] = "Legacy GBC engine for animated GIFs."
-	}
-	trimHint := overflowHints[overflowTrim]
-	if !gs.videoMode {
-		trimHint = "Shortens the GIF to fit the ROM size."
+	trimHintText := func() string {
+		if gs.videoMode {
+			return overflowHints[overflowTrim]
+		}
+		return "Trims animations that exceed the ROM limit."
 	}
 	rasterLabels := []string{
 		"Auto (recommended)",
@@ -337,28 +364,22 @@ func (gs *gifEditorState) buildExportTab() (fyne.CanvasObject, func()) {
 		if n, err := strconv.Atoi(strings.TrimSuffix(v, " MB")); err == nil {
 			gs.cfg.MaxVideoMB = n
 		}
-		if gs.cfg.VideoCodec.IsTVP() || gs.overflow == overflowQuality {
-			gs.scheduleEstimate() // the fit depends on the size
-		} else {
-			gs.refreshEstimate()
-		}
+		gs.scheduleEstimate()
 	})
 	sizeSelect.SetSelected(fmt.Sprintf("%d MB", gs.cfg.MaxVideoMB))
-	gbvForm.Append("Max ROM", sizeSelect)
 
 	var syncing bool
 	overflowHint := hintLabel("")
 	overflowSelect := widget.NewSelect(overflowLabels, nil)
 	overflowSelect.SetSelectedIndex(int(gs.overflow))
 	overflowSelect.OnChanged = func(v string) {
-		was := gs.overflow
 		for i, l := range overflowLabels {
 			if l == v {
 				gs.overflow = overflowMode(i)
 			}
 		}
 		if gs.overflow == overflowTrim {
-			overflowHint.SetText(trimHint)
+			overflowHint.SetText(trimHintText())
 		} else {
 			overflowHint.SetText(overflowHints[gs.overflow])
 		}
@@ -370,11 +391,7 @@ func (gs *gifEditorState) buildExportTab() (fyne.CanvasObject, func()) {
 		if syncing {
 			return
 		}
-		if (was == overflowQuality) != (gs.overflow == overflowQuality) {
-			gs.scheduleEstimate()
-		} else {
-			gs.refreshEstimate()
-		}
+		gs.scheduleEstimate()
 	}
 
 	codec := widget.NewSelect([]string{core.CodecTVP.String(), core.CodecTVPDMG.String(), core.CodecGBVP3.String()}, nil)
@@ -420,17 +437,32 @@ func (gs *gifEditorState) buildExportTab() (fyne.CanvasObject, func()) {
 		nearPal,
 		hintLabel("Reuses nearly identical colors between frames to save ROM space with minimal shift."),
 	}
+	var audioCodecBox *fyne.Container
+	var audioCodecSelect *widget.Select
+	var audioCodecHint *widget.Label
 	var nearAudio *widget.Check
-	if gs.videoMode {
-		nearAudio = widget.NewCheck("Compact audio", func(v bool) { gs.cfg.TVPNearAudio = v; gs.scheduleEstimate() })
+	audioCodecHints := []string{
+		"Hybrid DPCM · 9198 Hz, fixed audio size, up to 90 video tiles per frame.",
+		"CH3 · ~7645 Hz, compressed audio, up to 127 video tiles per frame.",
+	}
+	if gs.allowVideo {
+		audioCodecLabels := []string{"Hybrid · 9198 Hz", "CH3 · 7645 Hz"}
+		audioCodecHint = hintLabel(audioCodecHints[gs.cfg.TVPAudio])
+		audioCodecSelect = widget.NewSelect(audioCodecLabels, nil)
+		audioCodecSelect.SetSelectedIndex(int(gs.cfg.TVPAudio))
+		nearAudio = widget.NewCheck("Compact audio (may add hiss)", func(v bool) {
+			gs.cfg.TVPNearAudio = v
+			gs.scheduleEstimate()
+		})
 		nearAudio.SetChecked(gs.cfg.TVPNearAudio)
-		cgbItems = append(cgbItems,
-			nearAudio,
-			hintLabel("Rounds 4-bit audio slightly to save ROM space; may add faint hiss."),
+		audioCodecBox = container.NewVBox(
+			widget.NewForm(widget.NewFormItem("Sound", audioCodecSelect)),
+			audioCodecHint,
 		)
+		cgbItems = append(cgbItems, nearAudio)
 	}
 	cgbOnly := container.NewVBox(cgbItems...)
-	tvpSec := newSectionKey(gs.kind(), "TVP Options", container.NewVBox(lcd, lcdHint, cgbOnly))
+	tvpSec := newSectionKey(gs.sectionScope(), "TVP Options", container.NewVBox(lcd, lcdHint, cgbOnly))
 
 	syncCodecUI := func() {
 		syncing = true
@@ -442,8 +474,40 @@ func (gs *gifEditorState) buildExportTab() (fyne.CanvasObject, func()) {
 				gs.compileBtn.SetText("Compile ROM (.gbc)")
 			}
 		}
-		codecHint.SetText(codecHints[gs.cfg.VideoCodec])
+		curCodecHints := []string{
+			"Default GBC engine. Sharp 160×144 tiles, dynamic colors.",
+			"Original Game Boy (4 shades, .gb). Up to 19.9 fps; higher rates are resampled.",
+			"Legacy GBC engine for animated GIFs.",
+		}
+		curTrimHint := "Trims animations that exceed the ROM limit."
+		if gs.videoMode {
+			curCodecHints[0] = "GBC · 160×144, dynamic colors. Rates above 29.9 fps are resampled."
+			curCodecHints[2] = "Legacy GBC engine. Supports up to 60 fps and splitting across multiple ROMs."
+			curTrimHint = overflowHints[overflowTrim]
+		}
+		codecHint.SetText(curCodecHints[gs.cfg.VideoCodec])
 		rasterHint.SetText(rasterHints[gs.cfg.TVPRaster])
+		if gs.fpsSelect != nil {
+			if gs.videoMode {
+				gs.fpsSelect.Enable()
+			} else {
+				gs.fpsSelect.Disable()
+			}
+		}
+		if gs.autoDetailCheck != nil {
+			if gs.videoMode {
+				gs.autoDetailCheck.Enable()
+			} else {
+				gs.autoDetailCheck.Disable()
+			}
+		}
+		if gs.muteCheck != nil {
+			if gs.videoMode {
+				gs.muteCheck.Enable()
+			} else {
+				gs.muteCheck.Disable()
+			}
+		}
 		switch gs.cfg.VideoCodec {
 		case core.CodecTVPDMG:
 			overflowSelect.Options = overflowLabels[:1]
@@ -491,11 +555,22 @@ func (gs *gifEditorState) buildExportTab() (fyne.CanvasObject, func()) {
 			nearPal.Disable()
 			rasterSelect.Disable()
 		}
-		if nearAudio != nil {
-			if gs.cfg.VideoCodec == core.CodecTVP && !gs.cfg.MuteVideo {
-				nearAudio.Enable()
+		if audioCodecBox != nil {
+			nearAudio.Hide()
+			if gs.videoMode && gs.cfg.VideoCodec == core.CodecTVP {
+				audioCodecBox.Show()
+				if gs.cfg.MuteVideo {
+					audioCodecSelect.Disable()
+					audioCodecHint.SetText("Muted · uses high-budget silent player (up to 127 video tiles per frame).")
+				} else {
+					audioCodecSelect.Enable()
+					audioCodecHint.SetText(audioCodecHints[gs.cfg.TVPAudio])
+				}
+				if !gs.cfg.MuteVideo && gs.cfg.TVPAudio == core.TVPAudioCH3 {
+					nearAudio.Show()
+				}
 			} else {
-				nearAudio.Disable()
+				audioCodecBox.Hide()
 			}
 		}
 		if gs.overflow == overflowQuality {
@@ -504,9 +579,22 @@ func (gs *gifEditorState) buildExportTab() (fyne.CanvasObject, func()) {
 			gs.qualitySlider.Enable()
 		}
 		if gs.overflow == overflowTrim {
-			overflowHint.SetText(trimHint)
+			overflowHint.SetText(curTrimHint)
 		} else {
 			overflowHint.SetText(overflowHints[gs.overflow])
+		}
+	}
+	gs.syncSourceUI = syncCodecUI
+
+	if audioCodecSelect != nil {
+		audioCodecSelect.OnChanged = func(v string) {
+			if audioCodecSelect.SelectedIndex() == int(core.TVPAudioCH3) {
+				gs.cfg.TVPAudio = core.TVPAudioCH3
+			} else {
+				gs.cfg.TVPAudio = core.TVPAudioDPCM
+			}
+			syncCodecUI()
+			gs.scheduleEstimate()
 		}
 	}
 
@@ -524,13 +612,16 @@ func (gs *gifEditorState) buildExportTab() (fyne.CanvasObject, func()) {
 	}
 
 	gbvForm.Append("Codec", codec)
-	if gs.videoMode {
+	gbvForm.Append("Max ROM", sizeSelect)
+	gbvForm.Append("Quality", sliderRow(gs.qualitySlider, gs.qualityVal))
+	if gs.allowVideo {
 		muteCheck := widget.NewCheck("Mute", func(v bool) {
 			gs.cfg.MuteVideo = v
 			syncCodecUI()
 			gs.scheduleEstimate()
 		})
 		muteCheck.SetChecked(gs.cfg.MuteVideo)
+		gs.muteCheck = muteCheck
 		gbvForm.Append("Audio", muteCheck)
 	}
 	gbvForm.Append("If too long", overflowSelect)
@@ -539,25 +630,42 @@ func (gs *gifEditorState) buildExportTab() (fyne.CanvasObject, func()) {
 	gs.estimateLbl = widget.NewLabel("")
 	gs.estimateLbl.Wrapping = fyne.TextWrapWord
 	gs.estimateLbl.TextStyle = fyne.TextStyle{Bold: true}
+	gs.estimateBar = widget.NewProgressBar()
+	gs.estimateBar.Hide()
 	gs.refreshEstimate()
 
-	hints := []fyne.CanvasObject{gbvForm, overflowHintBox, gs.estimateLbl}
-	encSec := newSectionKey(gs.kind(), "Encoding", container.NewVBox(hints...))
+	hints := []fyne.CanvasObject{gbvForm}
+	if audioCodecBox != nil {
+		hints = append(hints, audioCodecBox)
+	}
+	hints = append(hints, overflowHintBox)
+	encSec := newSectionKey(gs.sectionScope(), "Encoding", container.NewVBox(hints...))
 
 	nameEntry := widget.NewEntry()
 	nameEntry.SetText(gs.cfg.Name)
-	nameEntry.SetPlaceHolder(strings.ToLower(gs.kind()))
-	nameEntry.OnChanged = func(v string) { gs.cfg.Name = core.SanitizeName(v) }
+	nameEntry.SetPlaceHolder(strings.ToLower(gs.sectionScope()))
+	nameEntry.OnChanged = func(v string) {
+		if strings.TrimSpace(v) == "" {
+			gs.cfg.Name = gs.sectionScope()
+			return
+		}
+		gs.cfg.Name = core.SanitizeName(v)
+	}
 
 	outDirEntry := widget.NewEntry()
 	outDirEntry.SetText(gs.cfg.OutputDir)
 	outDirEntry.SetPlaceHolder("out")
-	outDirEntry.OnChanged = func(v string) { gs.cfg.OutputDir = v }
+	outDirEntry.OnChanged = func(v string) { gs.cfg.OutputDir = core.NormalizeOutputDir(v) }
 
-	outSec := newSectionKey(gs.kind(), "Output", widget.NewForm(
+	outputForm := widget.NewForm(
 		widget.NewFormItem("Name", nameEntry),
-		widget.NewFormItem("Output Dir", outDirEntry),
-	))
+		widget.NewFormItem("Folder", outDirEntry),
+	)
+	outputBtn := widget.NewButtonWithIcon("Output…", theme.SettingsIcon(), func() {
+		d := dialog.NewCustom("ROM name and folder", "Done", outputForm, gs.win)
+		d.Resize(fyne.NewSize(440, 180))
+		d.Show()
+	})
 
 	gs.compileBtn = widget.NewButtonWithIcon("Compile ROM (.gbc)", theme.MediaPlayIcon(), func() { gs.doCompile() })
 	gs.compileBtn.Importance = widget.HighImportance
@@ -565,18 +673,20 @@ func (gs *gifEditorState) buildExportTab() (fyne.CanvasObject, func()) {
 	syncCodecUI()
 	actionBox := container.NewVBox(
 		gs.compileBtn,
-		widget.NewButtonWithIcon("Open output folder", theme.FolderIcon(), func() { openOutputFolder(gs.cfg.OutputDir) }),
+		container.NewGridWithColumns(2, outputBtn,
+			widget.NewButtonWithIcon("Open folder", theme.FolderIcon(), func() { openOutputFolder(gs.cfg.OutputDir) })),
 	)
 
 	refresh := func() {
 		nameEntry.SetText(gs.cfg.Name)
 		outDirEntry.SetText(gs.cfg.OutputDir)
 	}
-	return container.NewBorder(nil, actionBox, nil, nil, panelColumn(encSec.tile, tvpSec.tile, outSec.tile)), refresh
+	footer := container.NewVBox(gs.estimateLbl, gs.estimateBar, actionBox)
+	return container.NewBorder(nil, footer, nil, nil, panelColumn(encSec.tile, tvpSec.tile)), refresh
 }
 
 func (gs *gifEditorState) openGIF() {
-	pickFile("Open GIF", false, fileFilter{"GIF Files", gifExts}, gs.setStatus, gs.loadGIF)
+	pickFile("Open image or GIF", false, fileFilter{"Images and GIFs", slices.Concat(imageExts, gifExts)}, gs.setStatus, gs.loadGIF)
 }
 
 func (gs *gifEditorState) setName(path string) {
@@ -588,7 +698,11 @@ func (gs *gifEditorState) setName(path string) {
 
 func (gs *gifEditorState) updateInfo() {
 	if len(gs.srcFrames) == 0 {
-		gs.infoLbl.SetText("No " + gs.kind() + " loaded")
+		gs.infoLbl.SetText("No " + gs.emptyKind() + " loaded")
+		return
+	}
+	if !gs.videoMode && len(gs.srcFrames) == 1 {
+		gs.infoLbl.SetText(fmt.Sprintf("Still image · %d×%d px source", gs.srcSize.X, gs.srcSize.Y))
 		return
 	}
 	fps := video.GIFFPS(gs.delays)
@@ -686,7 +800,7 @@ func (p *progressDialog) phase(lo, hi float64, label string) func(done, total in
 		if total <= 0 {
 			return
 		}
-		p.set(lo+(hi-lo)*float64(done)/float64(total), fmt.Sprintf("%s frames %d / %d…", label, done, total))
+		p.set(lo+(hi-lo)*float64(done)/float64(total), progressText(label, done, total, 1))
 	}
 }
 
@@ -725,9 +839,10 @@ func (gs *gifEditorState) warnTruncated(res video.Result) {
 		advice = "raise the Max ROM size, " + advice
 	}
 	if gs.videoMode {
-		advice = "choose Trim or Split under “If too long”, lower the Frame rate, " + advice
-	} else {
-		advice = "choose Trim under “If too long”, " + advice
+		advice = "lower the frame rate, " + advice
+		if !gs.cfg.VideoCodec.IsTVP() {
+			advice = "choose Split under “If too long”, " + advice
+		}
 	}
 	msg := fmt.Sprintf(
 		"Too long for a %d MB ROM — only %d of %d frames fit.\n"+
@@ -744,6 +859,18 @@ func (gs *gifEditorState) encodeParams() (float64, []byte) {
 		return gs.targetFPS, gs.audioPCM
 	}
 	return video.GIFDisplayFPS, nil
+}
+
+func (gs *gifEditorState) openMedia() {
+	pickFile("Open video or GIF", false,
+		fileFilter{"Video & GIF", slices.Concat(videoExts, gifExts)},
+		gs.setStatus, func(path string) {
+			if hasExt(path, gifExts) {
+				gs.loadGIF(path)
+			} else {
+				gs.loadVideo(path)
+			}
+		})
 }
 
 func (gs *gifEditorState) openVideo() {
@@ -785,15 +912,19 @@ func (gs *gifEditorState) setFrames(frames []*image.RGBA, srcSize image.Point, d
 		gs.cropWidget.SrcImage = frames[0]
 	}
 	if len(frames) <= 1 {
+		gs.frameControls.Hide()
 		gs.frameSlider.Max = 1
 		gs.frameSlider.SetValue(0)
 		gs.frameSlider.Disable()
 	} else {
+		gs.frameControls.Show()
 		gs.frameSlider.Max = float64(len(frames) - 1)
 		gs.frameSlider.SetValue(0)
 		gs.frameSlider.Enable()
 	}
-	gs.compileBtn.Enable()
+	if !gs.busy.Load() && !gs.compilePending {
+		gs.compileBtn.Enable()
+	}
 	gs.refreshCropInfo()
 	gs.showFrame(0)
 	gs.updateInfo()
@@ -814,8 +945,8 @@ const (
 var overflowLabels = []string{"Trim the clip", "Fit by lowering the quality", "Split into several ROMs"}
 
 var overflowHints = []string{
-	"Shortens the clip, video and audio together.",
-	"Lowers the quality until the whole clip fits.",
+	"If the ROM fills up, the end of the video and audio will be cut.",
+	"Chooses quality automatically. If the clip still exceeds the limit, the end is trimmed.",
 	"Several ROMs: name_part1, name_part2…",
 }
 
@@ -827,7 +958,7 @@ func (gs *gifEditorState) setStatus(msg string) {
 func parseFPSInput(s string) (float64, bool) {
 	s = strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(s), "fps"))
 	v, err := strconv.ParseFloat(s, 64)
-	if err != nil || v < 1 || v > 60 {
+	if err != nil || !(v >= 1 && v <= 60) {
 		return 0, false
 	}
 	return v, true
@@ -858,6 +989,13 @@ func (gs *gifEditorState) applyFPS(v string) {
 		return
 	}
 	path := gs.videoSrcPath
+	if !gs.loading.CompareAndSwap(false, true) {
+		return
+	}
+	gs.cancelEstimate()
+	gs.estimate = nil
+	gs.estimateBar.Hide()
+	gs.estimateLbl.SetText("Updating frame rate…")
 	goSafe(gs.setStatus, func() { gs.decodeVideo(path, false, n) })
 }
 

@@ -40,11 +40,11 @@ type appState struct {
 	outputCanvas *canvas.Image
 	statusBar    *lineLabel
 	paCropLabel  *widget.Label
+	pngSize      *widget.Label
 	gbCropLabel  *widget.Label
 	outputBtns   []*widget.Button // need a loaded image
 	busy         atomic.Bool
 
-	gif   *gifEditorState
 	video *gifEditorState
 	music *musicState
 	mode  string
@@ -99,14 +99,22 @@ func Run() {
 	var navBtns = map[string]*widget.Button{}
 
 	setMode := func(mode string) {
+		if s.video != nil && mode != "video" {
+			s.video.stopPlay()
+		}
 		if modeContent[mode] == nil {
 			switch mode {
-			case "gif":
-				modeContent[mode], s.gif = buildFramesEditorContent(win, s.cfg, false)
 			case "video":
 				modeContent[mode], s.video = buildFramesEditorContent(win, s.cfg, true)
 			case "music":
 				modeContent[mode], s.music = buildMusicEditorContent(win, s.cfg)
+				s.music.onGBDKChanged = func(home string) {
+					s.cfg.GBDKHome = home
+					a.Preferences().SetString(prefGBDKHome, home)
+					if s.settingsRefresh != nil {
+						s.settingsRefresh()
+					}
+				}
 			}
 		}
 		s.mode = mode
@@ -124,7 +132,7 @@ func Run() {
 
 	nav := container.NewHBox()
 	for _, m := range []struct{ key, label string }{
-		{"image", "Image"}, {"gif", "GIF"}, {"video", "Video"}, {"music", "Music"},
+		{"image", "Image"}, {"video", "Video"}, {"music", "Music"},
 	} {
 		key := m.key
 		b := widget.NewButton(m.label, func() { setMode(key) })
@@ -153,8 +161,6 @@ func Run() {
 // statusForMode reports to whichever editor is currently on screen.
 func (s *appState) statusForMode(msg string) {
 	switch {
-	case s.mode == "gif" && s.gif != nil:
-		s.gif.setStatus(msg)
 	case s.mode == "video" && s.video != nil:
 		s.video.setStatus(msg)
 	case s.mode == "music" && s.music != nil:

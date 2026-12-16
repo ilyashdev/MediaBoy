@@ -14,6 +14,7 @@ import (
 	"MediaBoy/internal/core"
 	"MediaBoy/internal/ffmpeg"
 	"MediaBoy/internal/gbdk"
+	"MediaBoy/internal/pcm"
 )
 
 // player.c.tmpl is the player's main.c; Build fills it in.
@@ -71,7 +72,7 @@ func Build(cfg core.ConvertConfig, songs []*core.Song, progress func(string), on
 	if len(songs) == 0 {
 		return res, fmt.Errorf("no songs")
 	}
-	dir := cfg.OutputDir
+	dir := core.NormalizeOutputDir(cfg.OutputDir)
 	if abs, err := filepath.Abs(dir); err == nil {
 		dir = abs
 	}
@@ -116,7 +117,7 @@ func Build(cfg core.ConvertConfig, songs []*core.Song, progress func(string), on
 			return len(c.chunks)
 		}
 		if codecOf(songs[i]) == codecPCM {
-			return pcmBanksFor(seconds[i], rate, dpcm)
+			return PCMTrackBanks(seconds[i], rate, dpcm)
 		}
 		return 0
 	}
@@ -263,7 +264,7 @@ func buildROM(cfg core.ConvertConfig, songs []*core.Song, chips map[int]chipTrac
 			return gbdk.CompileResult{}, notes, fmt.Errorf("track %d: %w", i+1, err)
 		}
 		full := pcmSamples(len(x), float64(rate))
-		banks, samples := encodeTrack(x, float64(rate), dpcm, room)
+		banks, samples := encodeTrack(x, float64(rate), dpcm, room, dmg)
 		if samples < full {
 			notes = append(notes, fmt.Sprintf("%s: cut to %s of %s", sg.DisplayTitle(),
 				formatTime(samples/rate), formatTime(full/rate)))
@@ -378,7 +379,7 @@ func buildROM(cfg core.ConvertConfig, songs []*core.Song, chips map[int]chipTrac
 	}
 	format := "8-bit"
 	if dpcm {
-		format = "DPCM"
+		format = "Hybrid DPCM / mu-law"
 	}
 	res.Output += fmt.Sprintf("[OK] %d track(s), %d PCM bank(s), %s at %d Hz, %d ROM banks\n", n, len(pcm), format, rate, cfg.ROMBanks)
 	return res, notes, nil
@@ -480,6 +481,7 @@ func playerSource(name string, dmg bool, rate, tma int, dpcm bool) (string, erro
 		"Name":         name,
 		"DPCM":         dpcm,
 		"DPCMSteps":    dpcmStepBytes(),
+		"MuLaw":        pcm.MuLaw,
 		"DMG":          dmg,
 		"Rate":         rate,
 		"TMA":          tma,

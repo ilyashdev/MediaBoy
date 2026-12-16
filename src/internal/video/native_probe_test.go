@@ -12,6 +12,19 @@ import (
 	"testing"
 )
 
+func v3TileLimits(rom []byte) (vblank, stream int) {
+	if rom[0x1ff6] != 3 {
+		return 96, 0
+	}
+	if rom[0x1ff7] >= 4 {
+		return nativeVBlankTiles, nativeStreamTiles
+	}
+	if rom[0x1ff7] == 3 {
+		return nativeVBlankTilesCH3, nativeStreamTiles
+	}
+	return 88, 39
+}
+
 // Run through the loop point. Observe the actual GDMA register writes,
 // charging 16 double-speed M-cycles per block plus a setup allowance.
 func checkProbeCPU(t *testing.T, rom []byte, maps []probeMap, ref []simFrame, updates []testUpdate) {
@@ -19,6 +32,8 @@ func checkProbeCPU(t *testing.T, rom []byte, maps []probeMap, ref []simFrame, up
 	p := &playerCPU{rom: rom, pc: 0x100, sp: 0xfffe, bankLo: 1, lcdOn: true}
 	p.io[0x40] = 0x91
 	v3 := rom[0x1ff6] == 3
+	v4 := v3 && rom[0x1ff7] >= 4
+	vblankTiles, streamTiles := v3TileLimits(rom)
 	// Legacy v3 ROMs stage at $c800. The streaming player starts
 	// Stage with LD HL,buffer / PUSH AF.
 	tileBase := 0xc800
@@ -42,6 +57,12 @@ func checkProbeCPU(t *testing.T, rom []byte, maps []probeMap, ref []simFrame, up
 	var blocks int
 	var early, sent, peak int
 	var nextHBlank int64
+	var mapBlocks, tileSent, tileSrc int
+	var dpcmSample, dpcmLevel, dpcmTotal int
+	dpcmLevel = 21
+	for _, f := range ref {
+		dpcmTotal += 154 * f.ticks()
+	}
 	audioStart := (int(rom[0x1ff1])+256*int(rom[0x1ff2]))*16384 + int(rom[0x1ff3]) + 256*int(rom[0x1ff4]) - 16384
 	for frame <= len(ref) {
 		if p.cyc > expected+10*period {
@@ -64,6 +85,14 @@ func checkProbeCPU(t *testing.T, rom []byte, maps []probeMap, ref []simFrame, up
 			p.wr(p.sp+1, byte(p.pc>>8))
 			p.pc = 0x48
 			p.tick(5)
+		} else if ime && p.ie&4 != 0 && p.ifl&4 != 0 {
+			ime = false
+			p.ifl &^= 4
+			p.sp -= 2
+			p.wr(p.sp, byte(p.pc))
+			p.wr(p.sp+1, byte(p.pc>>8))
+			p.pc = 0x50
+			p.tick(5)
 		}
 		op, arg := p.rd(p.pc), p.rd(p.pc+1)
 		if op == 0xf3 {
@@ -72,16 +101,47 @@ func checkProbeCPU(t *testing.T, rom []byte, maps []probeMap, ref []simFrame, up
 		if op == 0xfb || op == 0xd9 {
 			ime = true
 		}
-		if op == 0x12 {
+		if op == 0x12 && (!v3 || p.de() < 0xfe00) {
 			if p.lcdOn || int(p.de()) != 0x8000+tiles%4096 || int(p.io[0x4f]) != tiles/4096 || p.a != rom[0x2000+tiles] {
 				t.Fatal("bad tile upload")
 			}
 			tiles++
 		}
-		if op == 0xe0 {
-			switch arg {
+		if op == 0xe0 || op == 0xe2 {
+			port := arg
+			if op == 0xe2 {
+				port = p.c
+			}
+			switch port {
+			case 0x25:
+				if v4 && p.lcdOn && rom[0x1ff0] != 0 {
+					var wantLvl int
+					if dpcmSample < 20 {
+						wantLvl = dpcmSample + 1
+					} else {
+						dpcmLevel = decodedNativeLevel(rom[audioStart:], dpcmSample-20, dpcmLevel, rom[0x1ff5] == nativeHybridMode)
+						wantLvl = dpcmLevel
+					}
+					if wantLvl < 0 || wantLvl > nativePCMTop {
+						t.Fatalf("dpcm sample %d level %d out of range", dpcmSample, wantLvl)
+					}
+					want := nativePCMLevels[wantLvl]
+					if p.io[0x24] != want.nr50 || p.a != want.nr51 {
+						t.Fatalf("dpcm sample %d got (%02x,%02x) want (%02x,%02x)", dpcmSample, p.io[0x24], p.a, want.nr50, want.nr51)
+					}
+					dpcmSample++
+					if dpcmSample == 20+dpcmTotal {
+						dpcmLevel = 21
+					}
+				}
 			case 0x1e:
-				if p.a != 0x86 || p.io[0x1d] != 0xf6 || p.io[0x1a] != 128 || p.io[0x25] != 0x44 {
+				wantPeriod := p.io[0x1d] == 0xf6
+				wantPan := p.io[0x25] == 0x44
+				if v3 && rom[0x1ff7] >= 3 {
+					wantPeriod = p.io[0x1d] == 0xf4 || p.io[0x1d] == 0xed
+					wantPan = p.io[0x25] == 0x44
+				}
+				if p.a != 0x86 || !wantPeriod || p.io[0x1a] != 128 || !wantPan {
 					t.Fatal("CH3 setup")
 				}
 				var samples [16]byte
@@ -98,11 +158,29 @@ func checkProbeCPU(t *testing.T, rom []byte, maps []probeMap, ref []simFrame, up
 					src := int(p.io[0x51])*256 + int(p.io[0x52])
 					dst := int(p.io[0x53])*256 + int(p.io[0x54])
 					n := int(p.a&127) + 1
+					if p.a < 128 && v4 && rom[0x1ff0] != 0 && frame > 0 {
+						if tileSent == 0 {
+							tileSrc = src
+						}
+						if frame > 0 && (p.cyc < expected || p.cyc >= expected+10*cpuLine) {
+							t.Fatalf("frame %d tiles outside presentation VBlank by %d", frame, p.cyc-expected)
+						}
+						p.tick(16*n + 4)
+						tileSent += n
+						if early+tileSent == len(u.data)/16 {
+							end := (p.bankHi*256+p.bankLo)*16384 + int(p.de()) - 0x4000
+							if u.end != end || !bytes.Equal(u.data[early*16:], p.wram[tileSrc-0xc000:tileSrc-0xc000+16*tileSent]) {
+								t.Fatalf("frame %d dynamic tiles mismatch", frame)
+							}
+							early, sent, tileSent = 0, 0, 0
+						}
+						break
+					}
 					if p.io[0x4f] != 1 || src != tileBase+16*early || dst != u.addr+16*early || dst+n*16 > 4096 || sent != early {
 						t.Fatalf("frame %d invalid DMA %x -> %x, %d tiles", frame, src, dst, n)
 					}
 					if p.a >= 128 {
-						if !v3 || i == 0 || early != 0 || n > nativeStreamTiles || n+nativeVBlankTiles != len(u.data)/16 || p.rd(0xff41)&3 == 0 || p.ly() >= 144 {
+						if !v3 || i == 0 || early != 0 || n > streamTiles || n+vblankTiles != len(u.data)/16 || p.rd(0xff41)&3 == 0 || p.ly() >= 144 {
 							t.Fatal("invalid HDMA start")
 						}
 						check := func(pair [2]byte) {
@@ -117,8 +195,14 @@ func checkProbeCPU(t *testing.T, rom []byte, maps []probeMap, ref []simFrame, up
 						for _, pair := range updates[i-1].edges {
 							check(pair)
 						}
-						for _, j := range []int{13, 17} {
-							check([2]byte(ref[i-1].fx[j : j+2]))
+						if ref[i-1].objV3 {
+							for j := range ref[i-1].objCount {
+								check([2]byte{ref[i-1].objs[j][2], ref[i-1].objs[j][3]})
+							}
+						} else {
+							for _, j := range []int{13, 17} {
+								check([2]byte(ref[i-1].fx[j : j+2]))
+							}
 						}
 						early = n
 						peak = max(peak, n)
@@ -129,7 +213,7 @@ func checkProbeCPU(t *testing.T, rom []byte, maps []probeMap, ref []simFrame, up
 						t.Fatalf("frame %d tiles outside presentation VBlank by %d", frame, p.cyc-expected)
 					}
 					end := (p.bankHi*256+p.bankLo)*16384 + int(p.de()) - 0x4000
-					if n > 96 || v3 && n > 88 || u.end != end || !bytes.Equal(u.data[early*16:], p.wram[src-0xc000:src-0xc000+16*n]) {
+					if n > 96 || v3 && n > vblankTiles || u.end != end || !bytes.Equal(u.data[early*16:], p.wram[src-0xc000:src-0xc000+16*n]) {
 						t.Fatalf("frame %d dynamic tiles mismatch", frame)
 					}
 					early, sent = 0, 0
@@ -142,12 +226,35 @@ func checkProbeCPU(t *testing.T, rom []byte, maps []probeMap, ref []simFrame, up
 					dest += byte(frame%2) * 4
 					mapTime -= period
 				}
-				if tiles != 8192 || bank > 1 || int(p.io[0x4f]) != bank || p.io[0x51] != byte(0xc0+4*bank) || p.io[0x52] != 0 || p.io[0x53] != dest || p.io[0x54] != 0 || int(p.a) != blocksMap-1 {
-					t.Fatal("incorrect GDMA registers")
+				n := int(p.a&127) + 1
+				if v4 && rom[0x1ff0] != 0 && frame > 0 {
+					if int(p.io[0x4f]) != bank {
+						t.Fatalf("incorrect GDMA bank %d want %d", p.io[0x4f], bank)
+					}
+					if mapBlocks == 0 && (tiles != 8192 || bank > 1 || p.io[0x51] != byte(0xc0+4*bank) || p.io[0x52] != 0 || p.io[0x53] != dest || p.io[0x54] != 0) {
+						t.Fatal("incorrect GDMA registers")
+					}
+					if p.cyc < mapTime || p.cyc+int64(16*n)+4 >= mapTime+10*cpuLine {
+						t.Fatalf("frame %d late GDMA %d", frame, p.cyc-mapTime)
+					}
+					p.tick(16*n + 4)
+					mapBlocks += n
+					if mapBlocks < blocksMap {
+						break
+					}
+					mapBlocks = 0
+				} else {
+					if tiles != 8192 || bank > 1 || int(p.io[0x4f]) != bank || p.io[0x51] != byte(0xc0+4*bank) || p.io[0x52] != 0 || p.io[0x53] != dest || p.io[0x54] != 0 || int(p.a) != blocksMap-1 {
+						t.Fatal("incorrect GDMA registers")
+					}
+					if frame > 0 && (p.cyc < mapTime || p.cyc+int64(16*blocksMap)+4 >= mapTime+10*cpuLine) {
+						t.Fatalf("frame %d late GDMA %d", frame, p.cyc-mapTime)
+					}
+					p.tick(16*blocksMap + 4)
 				}
 				if v3 && ref[i].fx[0]|ref[i].fx[1] != 0 {
 					for j, e := range updates[i].edges {
-						if rom[0x1ff7] == 2 {
+						if rom[0x1ff7] >= 2 {
 							if j < 18 && ref[i].fx[0] == 0 {
 								continue
 							}
@@ -172,15 +279,18 @@ func checkProbeCPU(t *testing.T, rom []byte, maps []probeMap, ref []simFrame, up
 						t.Fatalf("frame %d map %d cell %d", frame, bank, k)
 					}
 				}
-				if frame > 0 && (p.cyc < mapTime || p.cyc+int64(16*blocksMap)+4 >= mapTime+10*cpuLine) {
-					t.Fatalf("frame %d late GDMA %d", frame, p.cyc-mapTime)
-				}
-				p.tick(16*blocksMap + 4)
 				if frame > 0 {
 					maxMapEnd = max(maxMapEnd, p.cyc-mapTime)
 				}
 				bank++
 			case 0x6b:
+				if v3 && rom[0x1ff7] >= 3 {
+					if objs >= 64 || p.a != ref[i].objRaw[objs] {
+						t.Fatalf("OBJ palette byte %d got %x want %x", objs, p.a, ref[i].objRaw[objs])
+					}
+					objs++
+					break
+				}
 				if !v3 || objs >= 12 || p.a != ref[i].fx[19+objs] {
 					t.Fatal("OBJ palette")
 				}
@@ -188,7 +298,8 @@ func checkProbeCPU(t *testing.T, rom []byte, maps []probeMap, ref []simFrame, up
 			case 0x68:
 				if adaptive && frame > 0 {
 					last := &ref[(frame-1)%len(ref)]
-					if p.ly() < 144 {
+					actualLine := (p.cyc - p.lcdStart) / cpuLine % 154
+					if actualLine < 144 {
 						if event >= len(last.raster) || p.a != 128+8*(last.raster[event][0]&7) || p.ly() != 15+(last.raster[event][0]&120) {
 							t.Fatalf("raster address frame %d event %d LY %d", frame, event, p.ly())
 						}
@@ -198,13 +309,13 @@ func checkProbeCPU(t *testing.T, rom []byte, maps []probeMap, ref []simFrame, up
 						t.Fatalf("incomplete raster frame %d events %d/%d", frame, event, len(last.raster))
 					}
 					event = 0
-					if bank == 0 && p.a == 128 {
+					if (bank == 0 || (v4 && bank == 2 && p.cyc < expected)) && p.a == 128 {
 						restore = 64
 						repeats++
 						break
 					}
 				}
-				if v3 && p.lcdOn && p.ly() < 144 {
+				if v3 && !adaptive && p.lcdOn && p.ly() < 144 {
 					if frame == 0 || p.a != ref[(frame-1)%len(ref)].fx[2]|128 {
 						t.Fatal("raster address")
 					}
@@ -217,16 +328,17 @@ func checkProbeCPU(t *testing.T, rom []byte, maps []probeMap, ref []simFrame, up
 			case 0x69:
 				if adaptive && frame > 0 {
 					last := &ref[(frame-1)%len(ref)]
+					actualLine := (p.cyc - p.lcdStart) / cpuLine % 154
 					if restore > 0 {
 						var pair [2]byte
 						putColor(pair[:], last.palette[0][(64-restore)/2])
-						if p.ly() < 144 || p.a != pair[restore%2] {
+						if actualLine < 144 || p.a != pair[restore%2] {
 							t.Fatal("repeat top palette")
 						}
 						restore--
 						break
 					}
-					if p.ly() < 144 {
+					if actualLine < 144 {
 						w := last.raster[event]
 						if p.ly() != 15+(w[0]&120) || (p.cyc-p.lcdStart)%cpuLine < 155 || p.a != w[raster%8+1] {
 							t.Fatalf("raster data frame %d event %d LY %d dot %d", frame, event, p.ly(), (p.cyc-p.lcdStart)%cpuLine)
@@ -238,7 +350,7 @@ func checkProbeCPU(t *testing.T, rom []byte, maps []probeMap, ref []simFrame, up
 						break
 					}
 				}
-				if v3 && p.lcdOn && p.ly() < 144 {
+				if v3 && !adaptive && p.lcdOn && p.ly() < 144 {
 					ly := p.ly()
 					if (ly != 63 && ly != 143) || (p.cyc-p.lcdStart)%cpuLine < 155 {
 						t.Fatalf("raster outside HBlank LY=%d", ly)
@@ -258,7 +370,7 @@ func checkProbeCPU(t *testing.T, rom []byte, maps []probeMap, ref []simFrame, up
 					break
 				}
 				if col >= len(colors) || colors[col] != p.a {
-					t.Fatal("palette data")
+					t.Fatalf("palette data frame %d bank %d col %d ly %d cyc %d exp %d restore %d", frame, bank, col, p.ly(), p.cyc, expected, restore)
 				}
 				col++
 			case 0x40:
@@ -269,10 +381,26 @@ func checkProbeCPU(t *testing.T, rom []byte, maps []probeMap, ref []simFrame, up
 				if v3 {
 					want |= 2
 					fx := ref[i].fx
-					if objs != 12 || !bytes.Equal(p.oam[:8], fx[11:19]) || p.io[0x43] != fx[0] || p.io[0x42] != fx[1] {
+					if ref[i].objV3 {
+						oamOK := objs == 64
+						for j := range 10 {
+							if j < ref[i].objCount {
+								if !bytes.Equal(p.oam[4*j:4*j+4], ref[i].objs[j][:]) {
+									oamOK = false
+								}
+							} else if p.oam[4*j] != 0 {
+								oamOK = false
+							}
+						}
+						if !oamOK || p.io[0x43] != fx[0] || p.io[0x42] != fx[1] {
+							t.Fatalf("v3 sprite/scroll mismatch frame %d objs=%d scroll=%x fx=%x", frame, objs, p.io[0x42:0x44], fx[:2])
+						}
+						objs = 0
+					} else if objs != 12 || !bytes.Equal(p.oam[:8], fx[11:19]) || p.io[0x43] != fx[0] || p.io[0x42] != fx[1] {
 						t.Fatalf("sprite/scroll mismatch frame %d objs=%d oam=%x scroll=%x fx=%x", frame, objs, p.oam[:8], p.io[0x42:0x44], fx)
+					} else {
+						objs = 0
 					}
-					objs = 0
 				}
 				if double {
 					want += byte(frame%2) * 8
@@ -314,12 +442,14 @@ func checkProbeCPU(t *testing.T, rom []byte, maps []probeMap, ref []simFrame, up
 		for _, f := range ref {
 			if adaptive {
 				n += 8 * len(f.raster) * f.ticks()
-				repeats -= f.ticks() - 1
+				if !v4 && (rom[0x1ff7] < 3 || len(f.raster) > 0) {
+					repeats -= f.ticks() - 1
+				}
 			} else {
 				n += 32 * f.count
 			}
 		}
-		if repeats != 0 {
+		if !v4 && repeats != 0 {
 			t.Fatal("incorrect repeat count")
 		}
 		if raster != n {
@@ -327,15 +457,42 @@ func checkProbeCPU(t *testing.T, rom []byte, maps []probeMap, ref []simFrame, up
 		}
 	}
 	if rom[0x1ff0] != 0 {
-		want := 0
-		for _, f := range ref {
-			want += 4 * f.ticks()
-		}
-		if blocks != want {
-			t.Fatalf("audio blocks %d want %d", blocks, want)
-		}
-		if p.hram[6] != rom[0x1ff3] || p.hram[7] != rom[0x1ff4] {
-			t.Fatal("audio rewind")
+		if v4 {
+			if rom[0x1ff5] == nativeHybridMode {
+				groups := dpcmTotal / nativeGroupSamples
+				mu := 0
+				for i := range groups {
+					mask := rom[audioStart+i/nativeAudioGroups*nativeDPCMBytesPerTick]
+					if mask&(0x80>>(i%nativeAudioGroups)) != 0 {
+						mu++
+					}
+				}
+				t.Logf("hybrid audio groups: %d DPCM, %d mu-law", groups-mu, mu)
+			}
+			want := -10
+			for _, f := range ref {
+				want += 154 * f.ticks()
+			}
+			if dpcmSample < want {
+				t.Fatalf("dpcm samples %d want >= %d", dpcmSample, want)
+			}
+			if p.late != 0 {
+				t.Fatalf("audio jitter: %d late halts", p.late)
+			}
+			if p.hram[4] != rom[0x1ff1] || p.hram[5] != rom[0x1ff2] || p.hram[6] != rom[0x1ff3] || p.hram[7] != rom[0x1ff4] {
+				t.Fatal("dpcm audio rewind")
+			}
+		} else {
+			want := 0
+			for _, f := range ref {
+				want += 4 * f.ticks()
+			}
+			if blocks != want {
+				t.Fatalf("audio blocks %d want %d", blocks, want)
+			}
+			if p.hram[6] != rom[0x1ff3] || p.hram[7] != rom[0x1ff4] {
+				t.Fatal("audio rewind")
+			}
 		}
 	}
 	t.Logf("peak HDMA %d tiles", peak)
@@ -392,6 +549,7 @@ func probeDecodeTrace(t *testing.T, rom []byte, maps []probeMap, trace func(end,
 	var out []simFrame
 	var updates []testUpdate
 	var palette [64]byte
+	var objRaw [64]byte
 	pos := 16384
 	for {
 		if rom[pos] == 255 {
@@ -406,7 +564,89 @@ func probeDecodeTrace(t *testing.T, rom []byte, maps []probeMap, trace func(end,
 		pos++
 		var edges [39][2]byte
 		if rom[0x1ff6] == 3 {
-			if rom[0x1ff7] == 2 {
+			if rom[0x1ff7] >= 3 {
+				f.objV3 = true
+				flags := rom[pos]
+				pos++
+				f.refreshes = 2 * f.count
+				if flags&0x80 != 0 {
+					f.refreshes++
+				}
+				for j := range f.splitAt {
+					f.splitAt[j] = 144
+				}
+				if flags&0x08 != 0 {
+					last := 0
+					var groupCnt [8]int
+					for {
+						w := rasterWrite(rom[pos : pos+9])
+						pos += 9
+						y, g := 16+int(w[0]&120), w[0]&7
+						if y <= last || y > 136 || groupCnt[g] >= 2 || len(f.raster) >= 12 {
+							t.Fatal("bad raster order")
+						}
+						last = y
+						groupCnt[g]++
+						if f.splitAt[g] == 144 {
+							f.splitAt[g] = byte(y)
+						}
+						f.raster = append(f.raster, w)
+						if len(f.raster) == 1 {
+							f.fx[2] = g * 8
+							copy(f.fx[3:11], w[1:])
+						}
+						if w[0]&128 == 0 {
+							break
+						}
+					}
+				}
+				if flags&0x02 != 0 {
+					f.objCount = int(rom[pos])
+					pos++
+					palMask := rom[pos]
+					pos++
+					if f.objCount < 1 || f.objCount > 10 {
+						t.Fatal("bad objCount")
+					}
+					for p := range 8 {
+						if palMask&(1<<p) != 0 {
+							copy(objRaw[8*p+2:8*p+8], rom[pos:pos+6])
+							pos += 6
+						}
+					}
+					for j := range f.objCount {
+						copy(f.objs[j][:], rom[pos:pos+4])
+						pos += 4
+					}
+				}
+				f.objRaw = objRaw
+				for p := range 8 {
+					for c := 1; c < 4; c++ {
+						f.objPal[p][c] = color555(objRaw[8*p+2*c : 8*p+2*c+2])
+					}
+				}
+				if flags&0x01 != 0 {
+					sc := rom[pos]
+					pos++
+					f.fx[0], f.fx[1] = sc&7, (sc>>4)&7
+					if f.fx[0] != 0 {
+						for j := range 18 {
+							copy(edges[j][:], rom[pos:pos+2])
+							pos += 2
+						}
+					}
+					if f.fx[1] != 0 {
+						for j := 18; j < 38; j++ {
+							copy(edges[j][:], rom[pos:pos+2])
+							pos += 2
+						}
+						if f.fx[0] != 0 {
+							copy(edges[38][:], rom[pos:pos+2])
+							pos += 2
+						}
+					}
+				}
+			} else if rom[0x1ff7] == 2 {
 				flags := rom[pos]
 				pos++
 				f.refreshes = 2 * f.count
@@ -561,7 +801,9 @@ func probeDecodeTrace(t *testing.T, rom []byte, maps []probeMap, trace func(end,
 			if rom[pos] == 64 {
 				n := 16 * int(rom[pos+1]&127)
 				addr := 4096 + int(rom[pos+2])*256 + int(rom[pos+3])
-				if n == 0 || n > nativeMaxTiles*16 || rom[0x1ff6] != 3 && n > 96*16 || addr < 272*16 || addr+n > 8192 {
+				vblankTiles, streamTiles := v3TileLimits(rom)
+				maxTiles := vblankTiles + streamTiles
+				if n == 0 || rom[0x1ff6] == 3 && n > maxTiles*16 || rom[0x1ff6] != 3 && n > 96*16 || addr < 272*16 || addr+n > 8192 {
 					t.Fatal("invalid cache update")
 				}
 				u := decodeUpdate(rom, pos)

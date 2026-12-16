@@ -7,6 +7,7 @@ import (
 	"sort"
 
 	"MediaBoy/internal/ffmpeg"
+	"MediaBoy/internal/pcm"
 )
 
 // PCM playback. The player keeps every channel DAC on and every channel idle:
@@ -19,61 +20,24 @@ import (
 // ears; above it they drift apart, so the stream stops there: 43 even levels
 // where NR50 alone gives 8 per side.
 //
-// Two stream formats. Plain: a sample is one byte, its level. DPCM (the
-// default, half the size): a byte holds two samples, high nibble first, each
-// a step from dpcmSteps added to the last level. Each track's bytes fill
-// whole banks from $4000; the last byte of a full bank says "next bank" and
-// the track ends with an end byte. Plain levels stay below $F0 and DPCM never
-// uses nibble 8, so the codes cannot be data.
+// Plain PCM uses one byte per level. Hybrid has a mode byte and 15
+// packed bytes per aligned block. Only headers can be end markers.
 const (
-	pcmTopLevel = 42
-	pcmNextBank = 0xF0
-	pcmEnd      = 0xFF
-	dpcmNext    = 0x80
-	dpcmEnd     = 0x8F
-	// pcmBankData is the bytes a bank holds besides its next-bank byte.
-	pcmBankData = 0x4000 - 1
+	pcmTopLevel   = pcm.Top
+	pcmNextBank   = 0xf0
+	pcmEnd        = 0xff
+	pcmBankData   = 0x4000 - 1
+	blockBytes    = 16
+	blockSamples  = 2 * (blockBytes - 1)
+	blocksPerBank = 0x4000 / blockBytes
 )
 
-// dpcmSteps is the level change of each nibble; nibble 8 is reserved. The
-// steps were picked by A-weighted SNR on real music: at 16384 Hz DPCM loses
-// about 2.4 dB to plain bytes, at half the size.
-var dpcmSteps = [16]int{0, 1, -1, 2, -2, 3, -3, 4, 0, -4, 6, -6, 9, -9, 14, -14}
-
-// pcmLevel is how the player sets one output level.
-type pcmLevel struct{ nr50, nr51 uint8 }
-
-// pcmLevels maps each level 0..pcmTopLevel to NR50 and NR51, the two sides
-// as close as they get.
-var pcmLevels = func() (t [pcmTopLevel + 1]pcmLevel) {
-	type side struct{ vol, chans int }
-	sides := map[int]side{0: {0, 0}}
-	for c := 4; c >= 1; c-- {
-		for v := 7; v >= 0; v-- {
-			sides[(v+1)*c] = side{v, c}
-		}
+var dpcmSteps = pcm.Steps
+var pcmLevels = func() (out [pcmTopLevel + 1]struct{ nr50, nr51 byte }) {
+	for i, v := range pcm.Levels {
+		out[i].nr50, out[i].nr51 = v.NR50, v.NR51
 	}
-	lefts := make([]int, 0, len(sides))
-	for l := range sides {
-		lefts = append(lefts, l)
-	}
-	sort.Ints(lefts)
-	for lvl := range t {
-		best := -1
-		for _, l := range lefts {
-			sl := sides[l]
-			sr, ok := sides[lvl-l]
-			if !ok || (best >= 0 && abs(l-(lvl-l)) >= abs(best-(lvl-best))) {
-				continue
-			}
-			best = l
-			t[lvl] = pcmLevel{
-				nr50: uint8(sl.vol<<4 | sr.vol),
-				nr51: uint8(((1<<sl.chans)-1)<<4 | (1<<sr.chans - 1)),
-			}
-		}
-	}
-	return t
+	return
 }()
 
 func abs(v int) int {
@@ -154,11 +118,10 @@ func decodeTrack(path string, rate int, dmg bool) ([]float64, error) {
 // pcmCapacity is how many samples of a track fit into banks banks, the
 // ramps included.
 func pcmCapacity(banks int, dpcm bool) int {
-	n := banks*pcmBankData - 1 // the end byte
 	if dpcm {
-		n *= 2
+		return max(0, (banks*blocksPerBank-1)*blockSamples)
 	}
-	return max(0, n)
+	return max(0, banks*pcmBankData-1)
 }
 
 // pcmSamples is how many samples a track of n source samples plays.
@@ -166,15 +129,46 @@ func pcmSamples(n int, rate float64) int { return n + 2*int(pcmFade*rate) }
 
 // encodeTrack turns conditioned x into whole banks of stream, cut (with a
 // fade) to at most maxBanks. It returns the banks and the samples played.
-func encodeTrack(x []float64, rate float64, dpcm bool, maxBanks int) ([][]byte, int) {
+func encodeTrack(x []float64, rate float64, dpcm bool, maxBanks int, dmg bool) ([][]byte, int) {
+	if maxBanks < 1 {
+		return nil, 0
+	}
 	if room := pcmCapacity(maxBanks, dpcm) - 2*int(pcmFade*rate); len(x) > room {
 		x = x[:max(0, room)]
 	}
 	t := pcmTargets(x, rate)
-	if dpcm {
-		return streamBanks(dpcmStream(quantizeDPCM(t, rate)), dpcmNext, dpcmEnd), len(t)
+	if !dpcm {
+		return streamBanks(quantizePCM(t, rate), pcmNextBank, pcmEnd), len(t)
 	}
-	return streamBanks(quantizePCM(t, rate), pcmNextBank, pcmEnd), len(t)
+	// INC H + LD A,(HL) + LDH (NR51),A take six machine cycles.
+	// TAC=5 increments TIMA once per four machine cycles.
+	tma, _ := pcmTimer(int(rate), dmg)
+	response := pcm.Mixer(6.0 / float64(4*(256-tma)))
+	n := (len(t) + blockSamples - 1) / blockSamples
+	banks := make([][]byte, n/blocksPerBank+1)
+	for i := range banks {
+		banks[i] = make([]byte, 0x4000)
+	}
+	for len(t) < n*blockSamples {
+		t = append(t, 0)
+	}
+	state := pcm.NewEncoder(rate, 0)
+	for i := range n {
+		group := t[i*blockSamples:][:blockSamples]
+		block := banks[i/blocksPerBank][i%blocksPerBank*blockBytes:][:blockBytes]
+		delta, absolute := state, state
+		var alt [blockBytes - 1]byte
+		cost := delta.Group(group, block[1:], false, &response)
+		if absolute.Absolute(group, alt[:], &response) < cost {
+			block[0] = 0x10
+			copy(block[1:], alt[:])
+			state = absolute
+		} else {
+			state = delta
+		}
+	}
+	banks[n/blocksPerBank][n%blocksPerBank*blockBytes] = pcmEnd
+	return banks, len(t)
 }
 
 // conditionPCM prepares x (in [-1, 1]) for 43 levels in place: a high-pass
@@ -267,7 +261,7 @@ func pcmTargets(x []float64, rate float64) []float64 {
 type shaper struct{ h, errs []float64 }
 
 func newShaper(rate float64) *shaper {
-	h := shapingFilter(rate)
+	h := pcm.ShapingFilter(rate)
 	return &shaper{h, make([]float64, len(h))}
 }
 
@@ -285,7 +279,6 @@ func (s *shaper) put(q, u float64) {
 	s.errs[0] = max(-1, min(1, q-u)) // an overload must not run away
 }
 
-// quantizePCM maps targets to levels 0..pcmTopLevel, noise-shaped.
 func quantizePCM(t []float64, rate float64) []uint8 {
 	sh := newShaper(rate)
 	out := make([]uint8, len(t))
@@ -298,123 +291,12 @@ func quantizePCM(t []float64, rate float64) []uint8 {
 	return out
 }
 
-// quantizeDPCM maps targets to DPCM nibbles from level 0, noise-shaped.
-// Each step looks one sample ahead, so a jump the steps cannot make at once
-// is started early.
-func quantizeDPCM(t []float64, rate float64) []uint8 {
-	sh := newShaper(rate)
-	out := make([]uint8, len(t))
-	lvl := 0
-	for i, v := range t {
-		u := sh.target(v)
-		next := u
-		if i+1 < len(t) {
-			next = t[i+1]
-		}
-		best, bestCost := 0, math.MaxFloat64
-		for n, d := range dpcmSteps {
-			l := lvl + d
-			if n == 8 || l < 0 || l > pcmTopLevel {
-				continue
-			}
-			e := float64(l) - u
-			cost := e * e
-			if cost >= bestCost {
-				continue
-			}
-			ahead := math.MaxFloat64
-			for m, d2 := range dpcmSteps {
-				if l2 := l + d2; m != 8 && l2 >= 0 && l2 <= pcmTopLevel {
-					e2 := float64(l2) - next
-					ahead = min(ahead, e2*e2)
-				}
-			}
-			if cost += ahead; cost < bestCost {
-				best, bestCost = n, cost
-			}
-		}
-		lvl += dpcmSteps[best]
-		sh.put(float64(lvl), u)
-		out[i] = uint8(best)
-	}
-	return out
-}
-
-// dpcmLevels decodes nibbles back to levels, as the player does.
-func dpcmLevels(nibbles []uint8) []uint8 {
-	out := make([]uint8, len(nibbles))
-	lvl := 0
-	for i, n := range nibbles {
-		lvl += dpcmSteps[n]
-		out[i] = uint8(lvl)
-	}
-	return out
-}
-
-// dpcmStream packs nibbles two to a byte, high first.
-func dpcmStream(nibbles []uint8) []byte {
-	out := make([]byte, (len(nibbles)+1)/2)
-	for i, n := range nibbles {
-		out[i/2] |= n << (4 * (1 - i%2))
-	}
-	return out
-}
-
-// shapingFilter returns the error feedback taps h for rate: the noise comes
-// out shaped by 1 + h1 z^-1 + ..., and the taps minimise its A-weighted
-// power. That is linear prediction on the weighting's spectrum: the
-// autocorrelation of A-weighting², then Levinson-Durbin. The taps are
-// shrunk a little (bandwidth expansion) so the shaping cannot get too steep
-// for 43 levels.
-func shapingFilter(rate float64) []float64 {
-	const order, bins, shrink = 6, 2048, 0.9
-	var r [order + 1]float64
-	for b := range bins {
-		f := (float64(b) + 0.5) / bins * rate / 2
-		w := aWeight(f)
-		w *= w
-		for k := range r {
-			r[k] += w * math.Cos(2*math.Pi*f*float64(k)/rate)
-		}
-	}
-	a := levinson(r[:])
-	g := 1.0
-	for k := range a {
-		g *= shrink
-		a[k] *= g
-	}
-	return a
-}
-
 // aWeight is the A-weighting gain at f Hz (linear, 1 at 1 kHz).
 func aWeight(f float64) float64 {
 	f2 := f * f
 	ra := 12194.0 * 12194 * f2 * f2 /
 		((f2 + 20.6*20.6) * math.Sqrt((f2+107.7*107.7)*(f2+737.9*737.9)) * (f2 + 12194.0*12194))
 	return ra * 1.2589 // +2.0 dB
-}
-
-// levinson solves the normal equations for autocorrelation r and returns
-// the prediction error filter's taps a1..ap (a0 = 1).
-func levinson(r []float64) []float64 {
-	p := len(r) - 1
-	a := make([]float64, p+1)
-	a[0] = 1
-	e := r[0]
-	for i := 1; i <= p; i++ {
-		acc := r[i]
-		for j := 1; j < i; j++ {
-			acc += a[j] * r[i-j]
-		}
-		k := -acc / e
-		prev := append([]float64(nil), a...)
-		for j := 1; j < i; j++ {
-			a[j] = prev[j] + k*prev[i-j]
-		}
-		a[i] = k
-		e *= 1 - k*k
-	}
-	return a[1:]
 }
 
 // streamBanks lays out a track's stream as whole banks.
@@ -436,11 +318,11 @@ func streamBanks(stream []byte, next, end byte) [][]byte {
 	return append(banks, b)
 }
 
-// pcmBanksFor is how many banks a track of seconds takes.
-func pcmBanksFor(seconds float64, rate int, dpcm bool) int {
-	n := pcmSamples(int(seconds*float64(rate)), float64(rate))
+// PCMTrackBanks includes ramps, padded blocks and the final sentinel.
+func PCMTrackBanks(seconds float64, rate int, dpcm bool) int {
+	n := pcmSamples(int(math.Ceil(seconds*float64(rate))), float64(rate))
 	if dpcm {
-		n = (n + 1) / 2
+		return ((n+blockSamples-1)/blockSamples)/blocksPerBank + 1
 	}
 	return n/pcmBankData + 1
 }

@@ -3,16 +3,67 @@ package ui
 import (
 	"context"
 	"fmt"
+	"image"
 	"time"
 
+	"MediaBoy/internal/core"
 	"MediaBoy/internal/video"
+
+	"fyne.io/fyne/v2"
+	"fyne.io/fyne/v2/container"
+	"fyne.io/fyne/v2/dialog"
+	"fyne.io/fyne/v2/widget"
 )
 
-// The Export tab shows how large the ROM gets before compiling. A settings
-// change re-encodes the clip in the background (after a pause, cancelled by
-// the next change) into an unlimited stream, which gives the cartridge size
-// and, for any Max ROM, how much of the clip fits. Everything here except the
-// job itself runs on the UI thread.
+// Both the live estimate and Compile use the same encoder and ROM limit.
+type clipEstimate struct {
+	video.Result
+	quality int
+	parts   []video.Part
+}
+
+type clipEncoder struct {
+	cfg       core.ConvertConfig
+	videoMode bool
+	fps       float64
+	audio     []byte
+	delays    []int
+	mode      overflowMode
+	cache     *video.PaletteCache
+}
+
+func (gs *gifEditorState) encoder() clipEncoder {
+	fps, audio := gs.encodeParams()
+	return clipEncoder{gs.cfg, gs.videoMode, fps, audio, gs.delays, gs.overflow, gs.palCache}
+}
+
+func (e clipEncoder) build(ctx context.Context, frames []image.Image, progress func(int, int), passes video.FitProgress) (*clipEstimate, error) {
+	cfg, fit := e.cfg, e.mode == overflowQuality
+	q, mb := cfg.Quality, cfg.MaxVideoMB
+	var res video.Result
+	var err error
+	switch {
+	case cfg.VideoCodec.IsTVP():
+		if e.videoMode {
+			res, err = video.BuildTVP(ctx, frames, e.audio, e.fps, cfg, fit, progress)
+		} else {
+			res, err = video.BuildTVPGIF(ctx, frames, e.delays, cfg, fit, progress)
+		}
+		q = res.Quality
+	case !e.videoMode && fit:
+		res, q, err = video.BuildGIFFit(ctx, frames, e.delays, mb, e.cache, progress)
+	case !e.videoMode:
+		res, err = video.BuildGIF(ctx, frames, e.delays, q, mb, passes)
+	case fit:
+		res, q, err = video.BuildROMFit(ctx, frames, e.audio, e.fps, mb, e.cache, nil, progress)
+	case e.mode == overflowSplit:
+		parts, err := video.BuildParts(ctx, frames, e.audio, e.fps, q, mb, passes)
+		return &clipEstimate{parts: parts, quality: q}, err
+	default:
+		res, err = video.BuildTrimmed(ctx, frames, e.audio, e.fps, q, mb, passes)
+	}
+	return &clipEstimate{Result: res, quality: q}, err
+}
 
 const estimateDelay = 700 * time.Millisecond
 
@@ -20,7 +71,58 @@ const estimateDelay = 700 * time.Millisecond
 // cannot be cancelled, so a newer estimate waits for it instead.
 var estimateSem = make(chan struct{}, 1)
 
+func (e clipEncoder) stages() int {
+	switch e.cfg.VideoCodec {
+	case core.CodecTVP:
+		return 3
+	case core.CodecTVPDMG:
+		return 2
+	}
+	return 1
+}
+
+func progressText(label string, done, total, stages int) string {
+	if total <= 0 {
+		return label + "…"
+	}
+	if stages > 1 && total%stages == 0 {
+		n := total / stages
+		stage := max(0, done-1) / n
+		return fmt.Sprintf("%s · stage %d/%d · frame %d/%d", label, stage+1, stages, done-stage*n, n)
+	}
+	return fmt.Sprintf("%s · frame %d/%d", label, done, total)
+}
+
+// The estimate produces the complete ROM. Keep its encoder running when
+// Compile is pressed and write its result as soon as it is ready.
+func (gs *gifEditorState) waitForEstimate() {
+	gs.compilePending = true
+	gs.waitLabel = widget.NewLabel(gs.estimateLbl.Text)
+	gs.waitBar = widget.NewProgressBar()
+	gs.waitBar.SetValue(gs.estFraction)
+	cancel := widget.NewButton("Cancel", func() {
+		gs.cancelEstimate()
+		gs.estimateLbl.SetText("Estimate cancelled. Compile to try again.")
+		gs.setStatus("Compilation cancelled.")
+	})
+	body := container.NewVBox(gs.waitLabel, gs.waitBar, container.NewCenter(cancel))
+	gs.waiting = dialog.NewCustomWithoutButtons("Compiling "+gs.kind(), body, gs.win)
+	gs.waiting.Resize(fyne.NewSize(380, 140))
+	gs.waiting.Show()
+}
+
+func (gs *gifEditorState) endWait() {
+	gs.waiting.Hide()
+	gs.waiting, gs.waitLabel, gs.waitBar = nil, nil, nil
+	gs.compilePending = false
+	gs.compileBtn.Enable()
+}
+
 func (gs *gifEditorState) cancelEstimate() {
+	if gs.waiting != nil {
+		gs.endWait()
+	}
+	gs.estFraction = 0
 	gs.estGen++
 	if gs.estTimer != nil {
 		gs.estTimer.Stop()
@@ -35,7 +137,10 @@ func (gs *gifEditorState) cancelEstimate() {
 // scheduleEstimate drops the shown estimate and starts a new one after a pause.
 func (gs *gifEditorState) scheduleEstimate() {
 	gs.cancelEstimate()
-	gs.estimate, gs.fitEst = nil, nil
+	gs.estimate = nil
+	if gs.estimateBar != nil {
+		gs.estimateBar.Hide()
+	}
 	if gs.estimateLbl == nil || len(gs.srcFrames) == 0 {
 		gs.refreshEstimate()
 		return
@@ -51,137 +156,134 @@ func (gs *gifEditorState) startEstimate(gen int) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	gs.estCancel = cancel
-	src, cfg, cached, procGen, cache := gs.srcFrames, gs.cfg, gs.procFrames, gs.procGen, gs.palCache
-	fps, audio := gs.encodeParams()
-	delays := gs.delays
-	videoMode, videoPath, videoFPS, srcSize := gs.videoMode, gs.videoSrcPath, gs.targetFPS, gs.srcSize
-	fit := gs.fitMode()
+	enc := gs.encoder()
+	src, cfg, cached, procGen := gs.srcFrames, gs.cfg, gs.procFrames, gs.procGen
+	videoPath, srcSize := gs.videoSrcPath, gs.srcSize
 
 	goSafe(gs.setStatus, func() {
-		estimateSem <- struct{}{}
-		defer func() { <-estimateSem }()
-		if ctx.Err() != nil {
+		defer cancel()
+		select {
+		case estimateSem <- struct{}{}:
+			defer func() { <-estimateSem }()
+		case <-ctx.Done():
 			return
 		}
+		uiDo(func() {
+			if gen == gs.estGen {
+				gs.estimateLbl.SetText("Preparing frames…")
+			}
+		})
 		frames := cached
 		var err error
 		if frames == nil {
-			frames, err = prepareFrames(ctx, videoMode, videoPath, videoFPS, srcSize, src, cfg, func(int, int) {})
+			frames, err = prepareFrames(ctx, enc.videoMode, videoPath, enc.fps, srcSize, src, cfg, func(int, int) {})
 			if err == nil {
 				gs.keepFrames(frames, procGen)
 			}
 		}
-		var est video.Estimate
-		var fitEst video.FitEstimate
+		var est *clipEstimate
 		if err == nil {
 			frames, err = adjustFrames(ctx, frames, cfg, srcSize)
 		}
 		if err == nil {
-			if !videoMode {
-				if cfg.VideoCodec.IsTVP() {
-					res, err2 := video.BuildTVPGIF(ctx, frames, delays, cfg, fit, nil)
-					err = err2
-					fitEst = video.FitEstimate{Result: res, FPS: video.GIFFPS(delays), MaxMB: cfg.MaxVideoMB, Quality: res.Quality}
-				} else if fit {
-					fitEst, err = video.EstimateGIFFit(ctx, frames, delays, cfg.MaxVideoMB, cache)
-				} else {
-					est, err = video.EstimateGIF(ctx, frames, delays, cfg.Quality, cache)
+			var last time.Time
+			report := func(label string, done, total int) {
+				if time.Since(last) < 200*time.Millisecond || ctx.Err() != nil {
+					return
 				}
-			} else if cfg.VideoCodec.IsTVP() {
-				res, err2 := video.BuildTVP(ctx, frames, audio, fps, cfg, fit, nil)
-				err = err2
-				fitEst = video.FitEstimate{Result: res, FPS: fps, MaxMB: cfg.MaxVideoMB, Quality: res.Quality}
-			} else if fit {
-				fitEst, err = video.EstimateFit(ctx, frames, audio, fps, cfg.MaxVideoMB, cache, nil)
-			} else {
-				est, err = video.EstimateROM(ctx, frames, audio, fps, cfg.Quality, cache)
+				last = time.Now()
+				fraction := float64(done) / float64(max(1, total))
+				uiDo(func() {
+					if gen == gs.estGen {
+						gs.estimateLbl.SetText(label)
+						gs.estFraction = fraction
+						if gs.waiting != nil {
+							gs.waitLabel.SetText(label)
+							gs.waitBar.SetValue(fraction)
+						}
+					}
+				})
 			}
+			report("Encoding…", 0, 0)
+			est, err = enc.build(ctx, frames, func(done, total int) {
+				report(progressText("Encoding", done, total, enc.stages()), done, total)
+			}, func(part, pass, done, total int) {
+				report(progressText(fmt.Sprintf("Part %d · pass %d", part, pass), done, total, 1), done, total)
+			})
 		}
 		uiDo(func() {
 			if gen != gs.estGen {
 				return
 			}
 			gs.estCancel = nil
+			write := gs.waiting != nil
+			if write {
+				gs.endWait()
+			}
 			if err != nil {
 				gs.estimateLbl.SetText("Could not estimate the ROM size: " + err.Error())
+				if write {
+					gs.compileFailed("Video error: ", err)
+				}
 				return
 			}
-			if fit || cfg.VideoCodec.IsTVP() {
-				gs.fitEst = &fitEst
-			} else {
-				gs.estimate = &est
-			}
+			gs.estimate = est
 			gs.refreshEstimate()
+			if write {
+				gs.doCompile()
+			}
 		})
 	})
 }
 
-// fitMode is "Fit by lowering the quality": the estimate is then the fit.
-func (gs *gifEditorState) fitMode() bool {
-	return gs.overflow == overflowQuality
-}
-
-// refreshEstimate words the estimate for the current Max ROM and overflow
-// choice; those need no new encode.
 func (gs *gifEditorState) refreshEstimate() {
 	if gs.estimateLbl == nil {
 		return
 	}
-	maxMB := gs.cfg.MaxVideoMB
-	if maxMB <= 0 {
-		maxMB = 8
-	}
-	if f := gs.fitEst; f != nil && gs.cfg.VideoCodec.IsTVP() {
-		name := "TVP"
-		if gs.cfg.VideoCodec.IsDMG() {
-			name = "TVP DMG"
-		}
-		usedSec, totalSec := float64(f.FramesUsed)/f.FPS, f.Seconds()
-		if !gs.videoMode {
-			usedSec = video.GIFDuration(gs.delays, f.FramesUsed)
-			totalSec = video.GIFDuration(gs.delays, f.FramesTotal)
-		}
-		if gs.fitMode() {
-			gs.estimateLbl.SetText(fmt.Sprintf("%s %s / %s ROM · %.1f of %.1f s (~%d %% quality)",
-				name, formatBytes(f.Used), formatBytes(len(f.ROM)), usedSec, totalSec, video.PercentFromQuality(f.Quality)))
-		} else {
-			gs.estimateLbl.SetText(fmt.Sprintf("%s %s / %s ROM · %.1f of %.1f s",
-				name, formatBytes(f.Used), formatBytes(len(f.ROM)), usedSec, totalSec))
-		}
+	e := gs.estimate
+	if e == nil {
+		gs.estimateLbl.SetText("Open a " + gs.emptyKind() + " to see the ROM size.")
 		return
 	}
-	if f := gs.fitEst; f != nil && gs.fitMode() {
-		if f.Truncated() {
-			gs.estimateLbl.SetText(fmt.Sprintf("Best fit at %d %% quality in %d MB keeps %.1f of %.1f s — the rest is dropped.",
-				video.PercentFromQuality(f.Quality), maxMB, float64(f.FramesUsed)/f.FPS, f.Seconds()))
-		} else {
-			gs.estimateLbl.SetText(fmt.Sprintf("ROM ≈ %s → %s cartridge. The whole %.1f s clip fits into %d MB at about %d %% quality.",
-				formatBytes(f.Used), formatBytes(len(f.ROM)), f.Seconds(), maxMB, video.PercentFromQuality(f.Quality)))
+	used, size, count := e.Used, len(e.ROM), 1
+	frames, total := e.FramesUsed, e.FramesTotal
+	if len(e.parts) > 0 {
+		count = len(e.parts)
+		for _, p := range e.parts {
+			used += p.Used
+			size += len(p.ROM)
+			frames += p.FramesUsed
 		}
-		return
+		total = frames
 	}
-	est := gs.estimate
-	if est == nil || gs.fitMode() {
-		if len(gs.srcFrames) == 0 {
-			gs.estimateLbl.SetText("Open a " + gs.kind() + " to see the ROM size.")
+	fps, _ := gs.encodeParams()
+	seconds := func(n int) float64 {
+		if !gs.videoMode && gs.cfg.VideoCodec.IsTVP() {
+			return video.GIFDuration(gs.delays, n)
 		}
-		return
+		return float64(n) / fps
 	}
-	sec := est.Seconds()
-	if est.FramesFor(maxMB) == est.Frames {
-		gs.estimateLbl.SetText(fmt.Sprintf("ROM ≈ %s → %s cartridge, the whole %.1f s clip.",
-			formatBytes(est.Bytes), formatBytes(est.Cart), sec))
-		return
+	summary := fmt.Sprintf("Full clip · %.2f s", seconds(total))
+	if !gs.videoMode && len(gs.srcFrames) == 1 {
+		summary = "Still image · 160×144"
 	}
-	if gs.overflow == overflowSplit {
-		// The parts share nothing: each carries the player and its own audio.
-		bytes := float64(est.Bytes) * float64(est.Frames) / float64(max(est.Fits8MB, 1))
-		parts := int(bytes/float64(maxMB<<20-0x8000)) + 1
-		gs.estimateLbl.SetText(fmt.Sprintf("About %d ROMs of %d MB for the %.1f s clip.", parts, maxMB, sec))
-		return
+	if frames < total {
+		summary = fmt.Sprintf("Only %.2f of %.2f s fit · %.2f s cut", seconds(frames), seconds(total), seconds(total)-seconds(frames))
 	}
-	gs.estimateLbl.SetText(fmt.Sprintf("%d MB holds %.1f of %.1f s — the rest is trimmed.",
-		maxMB, float64(est.TrimFramesFor(maxMB))/est.FPS, sec))
+	if gs.overflow == overflowQuality {
+		summary += fmt.Sprintf(" · %d%% quality", video.PercentFromQuality(e.quality))
+	}
+	file := "File " + formatBytes(size)
+	if count > 1 {
+		file = fmt.Sprintf("%d files · %s total", count, formatBytes(size))
+	}
+	gs.estimateLbl.SetText(summary + "\n" + file)
+	limit := count * max(1, gs.cfg.MaxVideoMB) << 20
+	gs.estimateBar.TextFormatter = func() string {
+		return fmt.Sprintf("%s used / %s limit", formatBytes(used), formatBytes(limit))
+	}
+	gs.estimateBar.SetValue(min(1.0, float64(used)/float64(limit)))
+	gs.estimateBar.Show()
 }
 
 // formatBytes shows a size in KB below 1 MB, whole MB for cartridge sizes.

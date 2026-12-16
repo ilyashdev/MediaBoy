@@ -57,6 +57,11 @@ func (s *appState) scheduleAutoConvert() {
 	if s.srcImage == nil {
 		return
 	}
+	s.previewGen++
+	s.result = nil
+	if s.pngSize != nil && s.activeTab == tabPixelArt {
+		s.pngSize.SetText("Calculating PNG size…")
+	}
 	s.autoTimerMu.Lock()
 	defer s.autoTimerMu.Unlock()
 	if s.autoTimer != nil {
@@ -91,6 +96,9 @@ func (s *appState) convertPreview() {
 				return
 			}
 			if err != nil {
+				if !gb && s.pngSize != nil {
+					s.pngSize.SetText("PNG size unavailable")
+				}
 				s.setStatus("Error: " + err.Error())
 				return
 			}
@@ -103,6 +111,9 @@ func (s *appState) convertPreview() {
 				s.outputCanvas.Image = shown
 				s.outputCanvas.Refresh()
 				b := shown.Bounds()
+				if !gb && s.pngSize != nil {
+					s.pngSize.SetText(fmt.Sprintf("PNG output · %d×%d px", b.Dx(), b.Dy()))
+				}
 				s.setStatus(fmt.Sprintf("%s %dx%d", what, b.Dx(), b.Dy()))
 			}
 		})

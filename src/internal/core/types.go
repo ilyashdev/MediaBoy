@@ -104,6 +104,22 @@ func (m RasterMode) String() string {
 	}
 }
 
+type TVPAudioCodec int
+
+const (
+	TVPAudioDPCM TVPAudioCodec = iota // Hybrid DPCM + mu-law on NR50+NR51
+	TVPAudioCH3                       // Standard 4-bit CH3 Wave RAM (~7645 Hz)
+)
+
+func (a TVPAudioCodec) String() string {
+	switch a {
+	case TVPAudioCH3:
+		return "Standard (CH3 Wave, 7645 Hz)"
+	default:
+		return "NR50+NR51 (DPCM + μ-law, 9198 Hz)"
+	}
+}
+
 type MusicCodec int
 
 const (
@@ -206,6 +222,7 @@ type ConvertConfig struct {
 	TVPOrdered      bool
 	TVPNearPalette  bool
 	TVPNearAudio    bool
+	TVPAudio        TVPAudioCodec
 	TVPRaster       RasterMode
 	MuteVideo       bool
 	PCMRate         int

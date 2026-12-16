@@ -5,20 +5,38 @@ import (
 	"testing"
 )
 
-// Exercise the actual assembled decoder, including the 9th bank bit,
+// Exercise the actual assembled decoders, including the 9th bank bit,
 // palette deltas, bitmap maps and a maximum-length update on loop restart.
 func TestHybridBanks(t *testing.T) {
-	for _, version := range []byte{2, 3} {
-		testHybridBanks(t, version)
+	for _, tc := range []struct {
+		name    string
+		version byte
+		ch3     bool
+	}{
+		{"v2", 2, false},
+		{"v3_dpcm", 3, false},
+		{"v3_ch3", 3, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testHybridBanks(t, tc.version, tc.ch3)
+		})
 	}
 }
-func testHybridBanks(t *testing.T, version byte) {
+func testHybridBanks(t *testing.T, version byte, ch3 bool) {
 	rom := bytes.Clone(nativePlayer)
+	vblank := 96
 	limit := 96
 	if version == 3 {
-		rom = bytes.Clone(player3)
-		limit = 88
+		if ch3 {
+			rom = bytes.Clone(player3CH3)
+			vblank = nativeVBlankTilesCH3
+		} else {
+			rom = bytes.Clone(player3)
+			vblank = nativeVBlankTiles
+		}
+		limit = vblank
 	}
+	maxTiles := vblank + nativeStreamTiles
 	rom[0x1ff6] = version
 	var patterns [4]probeTile
 	var codes rowCodes
@@ -48,12 +66,12 @@ func testHybridBanks(t *testing.T, version byte) {
 		if version == 3 && i >= 2 {
 			// Keep the next HDMA prefix clear even when the GDMA tails overlap.
 			// Exercise all prefix lengths and all four coding modes.
-			limit = nativeMaxTiles
+			limit = maxTiles
 			if i < 2+nativeStreamTiles {
-				limit = 89 + i - 2
+				limit = vblank + 1 + i - 2
 			}
 			if i%2 == 0 {
-				first = 256 - nativeMaxTiles
+				first = 256 - maxTiles
 			}
 		}
 		var cur probeMap
@@ -64,7 +82,7 @@ func testHybridBanks(t *testing.T, version byte) {
 		}
 		if version == 3 && i%2 == 1 {
 			for j, pair := range cur {
-				if int(pair[0]) >= 256-nativeMaxTiles {
+				if int(pair[0]) >= 256-maxTiles {
 					cur[j] = [2]byte{}
 				}
 			}
@@ -84,8 +102,12 @@ func testHybridBanks(t *testing.T, version byte) {
 			for j := range 8 {
 				fx[3+j] = byte((i + j) & 127)
 			}
-			// Stress all eight interrupts, including those during tile DMA.
-			data := []byte{pkt[0], 0x0f}
+			// Stress all eight raster interrupts and 1..10 OBJ sprites (plus 0-sprite frames).
+			flags := byte(0x0b)
+			if i%11 == 0 {
+				flags = 0x09
+			}
+			data := []byte{pkt[0], flags}
 			for j, y := range []byte{16, 32, 48, 64, 72, 96, 112, 136} {
 				tag := y - 16 + byte(j)
 				if j < 7 {
@@ -94,10 +116,25 @@ func testHybridBanks(t *testing.T, version byte) {
 				data = append(data, tag)
 				data = append(data, fx[3:11]...)
 			}
-			data = append(data, fx[11:15]...)
-			data = append(data, fx[19:25]...)
-			data = append(data, fx[15:19]...)
-			data = append(data, fx[25:31]...)
+			if flags&0x02 != 0 {
+				objCount := 1 + i%10
+				palMask := byte(1<<(i%8)) | 1
+				if i%7 == 0 {
+					palMask = 0xff
+				}
+				data = append(data, byte(objCount), palMask)
+				for p := range 8 {
+					if palMask&(1<<p) != 0 {
+						for c := range 6 {
+							data = append(data, byte((i+p*7+c)&127))
+						}
+					}
+				}
+				for j := range objCount {
+					// Keep bit 3 clear (VRAM bank 0) so sprites never collide with HDMA bank-1 tiles.
+					data = append(data, byte(16+j*8), byte(8+j*8), byte(j), byte(j%8))
+				}
+			}
 			data = append(data, (fx[1]<<4)|fx[0])
 			data = append(data, fx[31:]...)
 			pkt = append(data, pkt[1:]...)
@@ -113,7 +150,11 @@ func testHybridBanks(t *testing.T, version byte) {
 			tiles[j] = patterns[m]
 			raw = append(raw, tiles[j][:]...)
 		}
-		n, payload := codes.encode(tiles[:])
+		budget := nativeCH3CycleBudget
+		if version == 3 && !ch3 {
+			budget = nativeDPCMCycleBudget
+		}
+		n, payload := codes.encodeBudget(tiles[:], budget)
 		pos := len(rom)
 		rom = append(rom, 64, n, byte(first>>4), byte(first<<4))
 		rom = append(rom, payload...)
@@ -123,6 +164,9 @@ func testHybridBanks(t *testing.T, version byte) {
 	}
 	rom = append(rom, 0)
 	wave := makeWaveStream(bytes.Repeat([]byte{0x88}, 256*128))
+	if version == 3 && !ch3 {
+		wave = encodeNativeDPCM(nil, 512)
+	}
 	end := len(rom)
 	rom = append(rom, make([]byte, wave.layout(end, len(wave.raw), nil)-end)...)
 	wave.layout(end, len(wave.raw), rom)

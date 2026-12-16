@@ -16,6 +16,11 @@ type simFrame struct {
 	raster    []rasterWrite
 	splitAt   [8]byte
 	fx        [31]byte
+	objV3     bool
+	objCount  int
+	objs      [10][4]byte
+	objPal    [8][4][3]int
+	objRaw    [64]byte
 	native    bool
 	count     int
 	refreshes int
@@ -331,13 +336,18 @@ func sourceTimeline(n int, fps float64) []int {
 // simPixel is what the eye sees at (x, y): both fields blended.
 func simPixel(f *simFrame, x, y int) [3]int {
 	if v := f.fields[0][y][x]; v >= 32 {
+		if f.objV3 {
+			return f.objPal[(v-32)/4][(v-32)%4]
+		}
 		return color555(f.fx[19+2*int(v-32):])
 	}
 	a := f.palette[0][f.fields[0][y][x]]
 	if f.raster != nil {
 		id := f.fields[0][y][x]
-		if y >= int(f.splitAt[id/4]) {
-			return f.palette[1][id]
+		for _, w := range f.raster {
+			if int(w[0]&7) == int(id/4) && y >= 16+int(w[0]&120) {
+				a = color555(w[1+2*int(id&3):])
+			}
 		}
 		return a
 	}

@@ -25,6 +25,11 @@ func hasExt(path string, exts []string) bool {
 // them, switching to it. Runs on the UI thread; loaders run in the background
 // like after a file dialog.
 func (s *appState) handleDrop(uris []fyne.URI, setMode func(string)) {
+	if s.busy.Load() || (s.music != nil && s.music.busy.Load()) ||
+		(s.video != nil && (s.video.busy.Load() || s.video.compilePending || s.video.loading.Load())) {
+		s.statusForMode("File not opened. Wait for the current operation to finish, then drop it again.")
+		return
+	}
 	var paths []string
 	for _, u := range uris {
 		if u.Scheme() == "file" {
@@ -50,8 +55,8 @@ func (s *appState) handleDrop(uris []fyne.URI, setMode func(string)) {
 	for _, p := range paths {
 		switch {
 		case hasExt(p, gifExts):
-			setMode("gif")
-			goSafe(s.gif.setStatus, func() { s.gif.loadGIF(p) })
+			setMode("video")
+			goSafe(s.video.setStatus, func() { s.video.loadGIF(p) })
 		case hasExt(p, videoExts):
 			setMode("video")
 			goSafe(s.video.setStatus, func() { s.video.loadVideo(p) })
@@ -72,14 +77,18 @@ func (s *appState) handleDrop(uris []fyne.URI, setMode func(string)) {
 // handleDrop adds dropped audio/video files as tracks, or sets a dropped image
 // as the selected track's cover. Reports whether it used any of paths.
 func (ms *musicState) handleDrop(paths []string) bool {
-	used := false
+	var songs []string
 	for _, p := range paths {
 		if hasExt(p, songExts) || hasExt(p, videoExts) {
-			ms.addSongPath(p)
-			used = true
+			songs = append(songs, p)
 		}
 	}
-	if used {
+	if len(songs) > 0 {
+		goSafe(ms.setStatus, func() {
+			for _, p := range songs {
+				ms.addSongPath(p)
+			}
+		})
 		return true
 	}
 	for _, p := range paths {

@@ -59,11 +59,12 @@ func guidedReduce(in *image.RGBA, x, y int, center [3]int) [3]int {
 	var residual [3]int
 	for j, c := range [3]int{lum(center), center[0] - center[1], center[2] - center[1]} {
 		variance := (16*sq[j] - sum[j]*sum[j]) / 256
-		eps := [3]int{36, 225, 225}[j]
+		eps := [3]int{9, 36, 36}[j]
 		residual[j] = (sum[j] - 16*c) * eps / (16 * (eps + variance))
 	}
 	dg := residual[0] - (3*residual[1]+residual[2])/10
 	for i, d := range [3]int{dg + residual[1], dg, dg + residual[2]} {
+		d = max(-3, min(3, d))
 		center[i] = max(0, min(255, center[i]+d))
 	}
 	return center
@@ -73,6 +74,14 @@ func guidedReduce(in *image.RGBA, x, y int, center [3]int) [3]int {
 // Fit their shared gradient together with the original pixel samples.
 // Strong source edges and unrelated colours never share observations.
 func harmonizePalette(src image.Image, f *nativeFrame, cur *probeMap, v []probeVariant, lcd bool) {
+	var splitAt [8]int
+	for g := range splitAt {
+		splitAt[g] = 144
+	}
+	harmonizePaletteSplit(src, image.Point{}, f, cur, v, splitAt, lcd)
+}
+
+func harmonizePaletteSplit(src image.Image, phase image.Point, f *nativeFrame, cur *probeMap, v []probeVariant, splitAt [8]int, lcd bool) {
 	pal := evalPalette(f.palette[0], lcd)
 	var samples [32]mean3
 	var prev [160]int
@@ -80,15 +89,22 @@ func harmonizePalette(src image.Image, f *nativeFrame, cur *probeMap, v []probeV
 		left := 0
 		for x := range 160 {
 			p := cur[y/8*32+x/8]
-			id := 4*int(p[1]&7) + int(pattern(v, p).pixels[y%8*8+x%8])
+			g := int(p[1] & 7)
+			id := 4*g + int(pattern(v, p).pixels[y%8*8+x%8])
+			inZone0 := y-phase.Y < splitAt[g]
 			a := rgbAt(src, x, y)
-			samples[id].add(a)
+			if inZone0 {
+				samples[id].add(a)
+			}
 			link := func(other, dx, dy int) {
 				if id/4 == other/4 || dist3(pal[id], pal[other]) > 3000 {
 					return
 				}
+				if !inZone0 || (y+dy-phase.Y >= splitAt[other/4]) {
+					return
+				}
 				b := rgbAt(src, x+dx, y+dy)
-				if dist3(a, b) > 320 {
+				if dist3(a, b) > 200 {
 					return
 				}
 				var u, w [3]int
@@ -97,10 +113,8 @@ func harmonizePalette(src image.Image, f *nativeFrame, cur *probeMap, v []probeV
 					u[ch] = (pal[id][ch] + pal[other][ch] + step + 1) / 2
 					w[ch] = u[ch] - step
 				}
-				for range 3 {
-					samples[id].add(u)
-					samples[other].add(w)
-				}
+				samples[id].add(u)
+				samples[other].add(w)
 			}
 			if x > 0 && x%8 == 0 {
 				link(left, -1, 0)
@@ -121,5 +135,22 @@ func harmonizePalette(src image.Image, f *nativeFrame, cur *probeMap, v []probeV
 		}
 		f.palette[0][j] = snapChannelColor(rgb[0], rgb[1], rgb[2], lcd)
 	}
-	f.palette[1] = f.palette[0]
+	for g := range 8 {
+		if splitAt[g] >= 144 {
+			copy(f.palette[1][4*g:4*g+4], f.palette[0][4*g:4*g+4])
+		}
+	}
+}
+
+func harmonizePaletteWrites(src image.Image, phase image.Point, f *nativeFrame, cur *probeMap, v []probeVariant, writes []rasterWrite, lcd bool) {
+	var firstSplit [8]int
+	for g := range firstSplit {
+		firstSplit[g] = 144
+	}
+	for _, w := range writes {
+		g := int(w[0] & 7)
+		y := 16 + int(w[0]&120)
+		firstSplit[g] = min(firstSplit[g], y)
+	}
+	harmonizePaletteSplit(src, phase, f, cur, v, firstSplit, lcd)
 }

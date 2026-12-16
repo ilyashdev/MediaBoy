@@ -10,7 +10,8 @@ import (
 
 // ExportImage writes the GBDK sources for a converted full-colour image.
 func ExportImage(cfg core.ConvertConfig, full image.Image) error {
-	dir, name := cfg.OutputDir, cfg.Name
+	dir, name := core.NormalizeOutputDir(cfg.OutputDir), cfg.Name
+	cfg.OutputDir = dir
 	var err error
 	switch {
 	case cfg.Mode == core.ModeDMG:

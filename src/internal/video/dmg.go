@@ -212,7 +212,9 @@ func dmgQuantizeFrame(src, prevSrc image.Image, prevShown *[144][160]byte, lut [
 			// Use a little dither on shallow ramps only. Neither uniform
 			// fills nor thin outlines need a second texture.
 			span := max(rawL, l, r, u, d) - min(rawL, l, r, u, d)
-			strength := max(0, min(26, 3*span, 48-span))
+			// A 4x4 pattern near a threshold can break a smooth fill into
+			// isolated dots. Limit it to a narrow band around midtones.
+			strength := max(0, min(12, 2*span, 36-span, v/6, (255-v)/6))
 			offset := (2*matrix[y%4*4+x%4] - 15) * 85 * strength
 			shade := (v*4096 + 85*2048 + offset) / (85 * 4096)
 			out[y/8*20+x/8].put(y%8*8+x%8, byte(shade))
@@ -300,7 +302,7 @@ func (pic *dmgImage) joinContours(frame *dmgFrame, shared, page []dmgPattern) {
 			}
 		}
 		score := func(p dmgPattern, best int) int {
-			cost := 2 * p.distance(want)
+			cost := p.distance(want)
 			if cost >= best {
 				return cost
 			}
@@ -334,6 +336,7 @@ type dmgImage struct {
 type dmgFrame struct {
 	tiles [360]probeTile
 	refs  [360]int16
+	hold  [360]byte
 	n     int
 }
 
@@ -533,9 +536,11 @@ func dmgTileBudget(ctx context.Context, selected []dmgFrame, shared []probeTile,
 		return measure(floor+extra) > banks
 	})-1)
 	budgets := make([]int, n)
+	// Re-quantization with temporal feedback can create more distinct
+	// patterns than the first pass saw. Honour the actual reservation.
 	if measure(low) > banks || low == 128 {
 		for i := range budgets {
-			budgets[i] = low
+			budgets[i] = min(low, sizes[i])
 		}
 		return budgets, nil
 	}
@@ -553,7 +558,8 @@ func dmgTileBudget(ctx context.Context, selected []dmgFrame, shared []probeTile,
 			end++
 		}
 		for i := start; i < end; i++ {
-			budgets[(i+1)%n] = low
+			f := (i + 1) % n
+			budgets[f] = min(low, sizes[f])
 		}
 		for level := low + 1; level <= 128 && left >= 16; level++ {
 			for i := start; i < end && left >= 16; i++ {
@@ -631,6 +637,7 @@ func dmgFitWithPrev(frame *dmgFrame, shared, prevPage []dmgPattern, q, budget in
 	}
 	pic.tiles = make([]byte, 0, 16*min(budget, frame.n))
 	var newPlanes []dmgPattern
+	committed := 0
 	for k := 0; k < budget; k++ {
 		var altCost [360]int
 		var altID [360]byte
@@ -669,11 +676,29 @@ func dmgFitWithPrev(frame *dmgFrame, shared, prevPage []dmgPattern, q, budget in
 			}
 		}
 		if pick < 0 {
+			// Private uploads are contiguous. Replay an expensive slot if
+			// reaching a later slot can still pay for that prefix. Drop
+			// trailing replays when no subsequent replacement was useful.
+			if k < prevLen && k+1 < budget && evictLoss > 0 {
+				loss := 0
+				for _, c := range cells[:frame.n] {
+					loss += c.cost * c.count
+				}
+				if loss > (k+2-committed)*(q/4) {
+					p := prevPage[k]
+					for row := range 8 {
+						pic.tiles = append(pic.tiles, byte(p.lo>>(8*row)), byte(p.hi>>(8*row)))
+					}
+					newPlanes = append(newPlanes, p)
+					continue
+				}
+			}
 			break
 		}
 		p := cells[pick].planes
 		pic.tiles = append(pic.tiles, frame.tiles[pick][:]...)
 		newPlanes = append(newPlanes, p)
+		committed = len(newPlanes)
 		for j := range frame.n {
 			c := &cells[j]
 			if d := p.distance(c.planes); d < altCost[j] {
@@ -683,6 +708,8 @@ func dmgFitWithPrev(frame *dmgFrame, shared, prevPage []dmgPattern, q, budget in
 			}
 		}
 	}
+	newPlanes = newPlanes[:committed]
+	pic.tiles = pic.tiles[:16*committed]
 	// Uploads replace a prefix. A valuable early slot can block the whole
 	// prefix even on a cut. Compare a fresh fit when many errors remain.
 	if len(newPlanes) < budget {
@@ -690,7 +717,7 @@ func dmgFitWithPrev(frame *dmgFrame, shared, prevPage []dmgPattern, q, budget in
 		for _, c := range cells[:frame.n] {
 			loss += c.cost * c.count
 		}
-		if loss > 360 {
+		if loss > q/4 {
 			fresh, page := dmgFreshPage(frame, shared, q, budget)
 			cost := 0
 			for k, ref := range frame.refs {
@@ -704,7 +731,7 @@ func dmgFitWithPrev(frame *dmgFrame, shared, prevPage []dmgPattern, q, budget in
 					cost += cells[ref].planes.distance(page[id])
 				}
 			}
-			if cost+max(0, len(page)-len(newPlanes))*(q/4+1) < loss {
+			if cost+max(0, len(page)-len(newPlanes))*(q/4) < loss {
 				if len(page) < prevLen {
 					page = append(page, prevPage[len(page):]...)
 				}
@@ -787,6 +814,10 @@ func buildDMGTimed(ctx context.Context, frames []image.Image, ticks, ends []int,
 		}
 		luts[i], cuts[i] = tone.next(src)
 	}
+	sequence, err := analyzeSequence(ctx, n, frameAt)
+	if err != nil {
+		return Result{}, err
+	}
 	// First pass with tone-mapped edge-aware quantization to build the shared dictionary.
 	for i := range n {
 		if err := ctx.Err(); err != nil {
@@ -797,6 +828,19 @@ func buildDMGTimed(ctx context.Context, frames []image.Image, ticks, ends []int,
 			parallelCells(size, true, func(j int) {
 				selected[i+j].tiles = dmgQuantizeFrame(frameAt(i+j), nil, nil, luts[i+j], true)
 			})
+		}
+		selected[i].hold = sequence[i].hold
+		cuts[i] = cuts[i] || sequence[i].cut
+		// Track details into the next picture for cache priority only.
+		// Moving a quantized shade would also move the dither pattern.
+		packet := (i + n - 1) % n
+		if i+1 < n && !cuts[i+1] && !sequence[i+1].cut && boundary(packet+1)-boundary(packet) >= 4 {
+			current, next := frameAt(i), frameAt(i+1)
+			for k, hold := range selected[i].hold {
+				if hold == 0 && localMotion(current, next, k%20*8, k/20*8) != (image.Point{}) {
+					selected[i].hold[k] = 1
+				}
+			}
 		}
 		for _, p := range selected[i].tiles {
 			counts[p]++
@@ -876,6 +920,7 @@ func buildDMGTimed(ctx context.Context, frames []image.Image, ticks, ends []int,
 	rom[0x2800+len(boot)] = 255
 	var tailAudio []byte
 	var tailTicks int
+	pictures := []dmgImage{first}
 	used := 0
 	for i := range n {
 		if err := ctx.Err(); err != nil {
@@ -920,12 +965,14 @@ func buildDMGTimed(ctx context.Context, frames []image.Image, ticks, ends []int,
 				sound = wave[prev*64 : start*64]
 			}
 			next = dmgAppend(rom, pic.packetWithPrev(start-prev, sound, prevMap))
+			pictures = append(pictures, pic)
 			// prevMap aliases this slot. Publish only after encoding the row delta.
 			prevMaps[i%2] = pic.ids
 		}
 		// Reserve the loop packet, materializing only the accepted tail.
 		loopSize := first.packetSize(end-start, len(audio))
 		if len(next)+dmgPadding(len(next), loopSize)+loopSize+1 > limit {
+			pictures = pictures[:i]
 			break
 		}
 		tailAudio, tailTicks = audio, end-start
@@ -938,6 +985,10 @@ func buildDMGTimed(ctx context.Context, frames []image.Image, ticks, ends []int,
 		return Result{}, fmt.Errorf("no DMG frames fit")
 	}
 	rom = append(dmgAppend(rom, first.packet(tailTicks, tailAudio)), 0)
+	rom, err = repairDMG(ctx, rom, limit, len(planes), pictures, selected, frameAt, boundary, cuts, wave)
+	if err != nil {
+		return Result{}, err
+	}
 	size := len(rom)
 	rom = fixCartHeader(rom, 0)
 	return Result{ROM: rom, Used: size, FramesUsed: used, FramesTotal: totalFrames, Banks: len(rom) / 16384, Quality: q}, nil

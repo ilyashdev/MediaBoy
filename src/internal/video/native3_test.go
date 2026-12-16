@@ -51,6 +51,26 @@ func renderFX(f *simFrame, cur *probeMap, edges [39][2]byte, dict []byte) {
 			f.fields[0][y][x] = (p[1]&7)*4 + pixel(p, u, v)
 		}
 	}
+	if f.objV3 {
+		for j := f.objCount - 1; j >= 0; j-- {
+			b := f.objs[j]
+			if b[0] == 0 {
+				continue
+			}
+			p := [2]byte{b[2], b[3]}
+			pal := b[3] & 7
+			for k := range 64 {
+				x, y := int(b[1])-8+k%8, int(b[0])-16+k/8
+				if x < 0 || y < 0 || x >= 160 || y >= 144 {
+					continue
+				}
+				if v := pixel(p, k%8, k/8); v != 0 {
+					f.fields[0][y][x] = 32 + 4*pal + v
+				}
+			}
+		}
+		return
+	}
 	for j := range 2 {
 		b := fx[11+4*j:]
 		p := [2]byte{b[2], b[3]}
@@ -77,21 +97,55 @@ func TestNative3(t *testing.T) {
 		}
 		frames = append(frames, img)
 	}
-	for _, pcm := range [][]byte{nil, testAudio(len(frames), 24)} {
-		res, err := (NativeOptions{V3: true}).Build(t.Context(), frames, pcm, 24, 0, 1, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		peak := 0
-		seq := probeDecodeTrace(t, res.ROM, nil, func(_ int, n int) {
-			peak = max(peak, n)
+	for _, tc := range []struct {
+		name     string
+		ch3      bool
+		wantPeak int
+		wantFX   byte
+	}{
+		{"dpcm", false, nativeMaxTiles, 4},
+		{"ch3", true, nativeMaxTilesCH3, 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, pcm := range [][]byte{nil, testAudio(len(frames), 24)} {
+				res, err := (NativeOptions{V3: true, CH3Audio: tc.ch3}).Build(t.Context(), frames, pcm, 24, 0, 1, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if res.ROM[0x1ff7] != tc.wantFX {
+					t.Fatalf("$1ff7 = %d, want %d", res.ROM[0x1ff7], tc.wantFX)
+				}
+				peak := 0
+				seq := probeDecodeTrace(t, res.ROM, nil, func(_ int, n int) {
+					peak = max(peak, n)
+				})
+				if peak != tc.wantPeak {
+					t.Fatalf("peak upload %d, want %d", peak, tc.wantPeak)
+				}
+				if len(seq) != len(frames) || seq[1].fx[0] != 2 || seq[1].fx[1] != 1 {
+					t.Fatal("motion compensation")
+				}
+			}
 		})
-		if peak != nativeMaxTiles {
-			t.Fatalf("peak upload %d, want %d", peak, nativeMaxTiles)
-		}
-		if len(seq) != len(frames) || seq[1].fx[0] != 2 || seq[1].fx[1] != 1 {
-			t.Fatal("motion compensation")
-		}
+	}
+}
+
+func TestNative3CH3NearAudio(t *testing.T) {
+	frames := spriteClip()[:6]
+	pcm := testAudio(len(frames), 24)
+	res, err := (NativeOptions{V3: true, CH3Audio: true, NearAudio: true}).Build(t.Context(), frames, pcm, 24, 4, 1, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.ROM[0x1ff7] != 3 {
+		t.Fatalf("$1ff7 = %d, want 3", res.ROM[0x1ff7])
+	}
+	if res.ROM[0x1ff5] >= 2 {
+		t.Fatal("expected CH3 wave audio, got DPCM")
+	}
+	seq := probeDecode(t, res.ROM, nil)
+	if len(seq) != len(frames) {
+		t.Fatalf("decoded %d frames, want %d", len(seq), len(frames))
 	}
 }
 func TestNative3Export(t *testing.T) {
@@ -103,6 +157,7 @@ func TestNative3Export(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	vblank, _ := v3TileLimits(data)
 	var total, streamed, extra, peak, end int
 	var histogram [128]int
 	seq := probeDecodeTrace(t, data, nil, func(pos int, n int) {
@@ -110,18 +165,28 @@ func TestNative3Export(t *testing.T) {
 		total += n
 		histogram[n]++
 		peak = max(peak, n)
-		if n > nativeVBlankTiles {
+		if n > vblank {
 			streamed++
-			extra += n - nativeVBlankTiles
+			extra += n - vblank
 		}
 	})
 	used := end + 1
 	if data[0x1ff0] != 0 {
 		used = (int(data[0x1ff1])+256*int(data[0x1ff2]))*16384 + int(data[0x1ff3]) + 256*int(data[0x1ff4]) - 16384
-		var samples [16]byte
-		for _, f := range seq {
-			for range 4 * f.ticks() {
-				used = unpackWave(data, used, samples[:])
+		if data[0x1ff5] >= 2 {
+			size := nativeDPCMSamplesPerTick / 2
+			if data[0x1ff5] == nativeHybridMode {
+				size = nativeDPCMBytesPerTick
+			}
+			for _, f := range seq {
+				used += size * f.ticks()
+			}
+		} else {
+			var samples [16]byte
+			for _, f := range seq {
+				for range 4 * f.ticks() {
+					used = unpackWave(data, used, samples[:])
+				}
 			}
 		}
 	}
@@ -184,7 +249,7 @@ func TestNative3Export(t *testing.T) {
 		t.Logf("SameBoy matched %d visible refreshes, start %d, period %d", best, at+skip, len(expected))
 	}
 	var moved, split, obj int
-	var changes [9]int
+	var changes [13]int
 	for _, f := range seq {
 		changes[len(f.raster)]++
 		if f.fx[0]|f.fx[1] != 0 {
@@ -193,11 +258,11 @@ func TestNative3Export(t *testing.T) {
 		if f.palette[0] != f.palette[1] {
 			split++
 		}
-		if f.fx[11] > 0 {
+		if f.objCount > 0 || f.fx[11] > 0 {
 			obj++
 		}
 	}
-	t.Logf("frames by raster writes 0..8: %v", changes)
+	t.Logf("frames by raster writes 0..12: %v", changes)
 	t.Logf("frames %d scroll %d split %d sprites %d", len(seq), moved, split, obj)
 }
 func TestNative3Lookahead(t *testing.T) {
@@ -313,24 +378,24 @@ func TestNative3RecycledUpload(t *testing.T) {
 func TestNative3EarlySlots(t *testing.T) {
 	var prev probeMap
 	prev[0] = [2]byte{16, 8}
-	fx := make([]byte, 109)
-	fx[13], fx[14] = 17, 8
-	fx[17], fx[18] = 18, 8
-	fx[107], fx[108] = 19, 8
+	fx := &nativeFX{sx: 1, sy: 0, objCount: 2}
+	fx.objs[0][2], fx.objs[0][3] = 17, 8
+	fx.objs[1][2], fx.objs[1][3] = 18, 8
+	fx.edges[38] = [2]byte{19, 8}
 	free := availableSlots(&prev, fx)
 	for i := 272; i < 276; i++ {
 		if free[i] != 0 {
 			t.Fatalf("slot %d visible", i)
 		}
 	}
-	if free.capacity(275) != 88 || free.capacity(276) != nativeMaxTiles {
+	if free.capacity(275) != nativeVBlankTiles || free.capacity(276) != nativeMaxTiles {
 		t.Fatal("uninitialized gap")
 	}
 	for i := range prev {
 		prev[i] = [2]byte{byte(i), 8}
 	}
 	free = availableSlots(&prev, fx)
-	if free.capacity(512) != 88 {
+	if free.capacity(512) != nativeVBlankTiles {
 		t.Fatal("full cache must use only GDMA")
 	}
 }

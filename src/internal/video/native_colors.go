@@ -17,7 +17,7 @@ type colorPacket struct {
 	fit                                *rasterFit
 	start, end, command, cursor, fxLen int
 	odd, lcd                           bool
-	fx                                 []byte
+	fx                                 nativeFX
 	writes                             []rasterWrite
 	updates                            []probeTile
 	choices                            []colorChoice
@@ -39,6 +39,154 @@ func extraColors(src image.Image, cur *probeMap, v []probeVariant, fx []byte, pa
 	}
 	splitAt[int(fx[2])/8] = 64
 	return extraColorsAt(src, nil, nil, cur, v, fx, pal, splitAt, false)
+}
+
+func extraColorsWrites(src, prevSrc image.Image, prevShown *[144][160][3]int, cur *probeMap, v []probeVariant, fx *nativeFX, pal [32][3]int, existing []rasterWrite, lcd, ch3 bool) []colorChoice {
+	if len(existing) >= 12 {
+		return nil
+	}
+	var covered [144][160]bool
+	for i := range fx.objCount {
+		b := fx.objs[i]
+		if b[0] == 0 {
+			continue
+		}
+		p := pattern(v, [2]byte{b[2], b[3]})
+		for k, x := range p.pixels {
+			u, y := int(b[1])-8+k%8, int(b[0])-16+k/8
+			if x != 0 && u >= 0 && u < 160 && y >= 0 && y < 144 {
+				covered[y][u] = true
+			}
+		}
+	}
+	var sums [32]mean3
+	var sCnt [32]int
+	var sPrev [32][3]int64
+	var opts []colorChoice
+	rowPal := buildRowPalettesWrites(pal, existing, image.Point{}, lcd)
+	var usedLine [145]bool
+	var groupLines [8][]int
+	for _, w := range existing {
+		y := 16 + int(w[0]&120)
+		g := int(w[0] & 7)
+		if y < 144 {
+			usedLine[y] = true
+			groupLines[g] = append(groupLines[g], y)
+		}
+	}
+	for y := 143; y >= 16; y-- {
+		sy := y + int(fx.sy)
+		for x := range 160 {
+			if covered[y][x] {
+				continue
+			}
+			sx := x + int(fx.sx&7)
+			var p [2]byte
+			switch {
+			case sy >= 144:
+				p = fx.edges[18+sx/8]
+			case sx >= 160:
+				p = fx.edges[sy/8]
+			default:
+				p = cur[sy/8*32+sx/8]
+			}
+			id := 4*int(p[1]&7) + int(pattern(v, p).pixels[sy%8*8+sx%8])
+			c := rgbAt(src, x, y)
+			sums[id].add(c)
+			if prevSrc != nil && prevShown != nil {
+				old := rgbAt(prevSrc, x, y)
+				if abs8(c[0]-old[0])+abs8(c[1]-old[1])+abs8(c[2]-old[2]) <= 6 {
+					sh := prevShown[y][x]
+					sCnt[id]++
+					for ch := range 3 {
+						sPrev[id][ch] += int64(sh[ch])
+					}
+				}
+			}
+		}
+		if y%8 != 0 || usedLine[y] || (ch3 && (y == 80 || y == 120)) {
+			continue
+		}
+		for g := range 8 {
+			if len(groupLines[g]) >= 2 {
+				continue
+			}
+			tooClose := false
+			for _, gy := range groupLines[g] {
+				if abs8(y-gy) < 24 || gy > y {
+					tooClose = true
+					break
+				}
+			}
+			if tooClose {
+				continue
+			}
+			var c colorChoice
+			c.write[0] = byte(y - 16 + g)
+			for j := range 4 {
+				id := 4*g + j
+				s, old := sums[id], rowPal[y][id]
+				next := pal[id]
+				if s.n > 0 {
+					var rgb [3]int
+					for ch := range rgb {
+						rgb[ch] = rasterMean(int64(s.sum[ch]), sPrev[id][ch], s.n, sCnt[id])
+					}
+					next = snapChannelColor(rgb[0], rgb[1], rgb[2], lcd)
+				}
+				dNext := next
+				if lcd {
+					dNext = cgbDisplayColor(next)
+				}
+				for k, b := range dNext {
+					a := old[k]
+					c.gain += int64((a - b) * ((a+b)*s.n - 2*s.sum[k]))
+					if sn := sCnt[id]; sn > 0 {
+						a64, b64 := int64(a), int64(b)
+						tDiff := int64(sn)*(b64*b64-a64*a64) - 2*(b64-a64)*sPrev[id][k]
+						c.gain -= tDiff / 2
+					}
+				}
+				putColor(c.write[1+2*j:], next)
+			}
+			minGain := int64(0)
+			if prevShown != nil {
+				minGain = 9 * 512
+			}
+			if c.gain > minGain {
+				opts = append(opts, c)
+			}
+		}
+	}
+	sort.SliceStable(opts, func(i, j int) bool { return opts[i].gain > opts[j].gain })
+	limit := 12 - len(existing)
+	out := make([]colorChoice, 0, limit)
+	var addedGroup [8]bool
+	for _, c := range opts {
+		if len(out) >= limit {
+			break
+		}
+		y := 16 + int(c.write[0]&120)
+		g := int(c.write[0] & 7)
+		if usedLine[y] || addedGroup[g] || len(groupLines[g]) >= 2 {
+			continue
+		}
+		tooClose := false
+		for _, gy := range groupLines[g] {
+			if abs8(y-gy) < 24 {
+				tooClose = true
+				break
+			}
+		}
+		if tooClose {
+			continue
+		}
+		usedLine[y] = true
+		addedGroup[g] = true
+		groupLines[g] = append(groupLines[g], y)
+		out = append(out, c)
+	}
+	return out
 }
 
 func extraColorsAt(src, prevSrc image.Image, prevShown *[144][160][3]int, cur *probeMap, v []probeVariant, fx []byte, pal [32][3]int, splitAt [8]int, lcd bool) []colorChoice {
@@ -99,7 +247,7 @@ func extraColorsAt(src, prevSrc image.Image, prevShown *[144][160][3]int, cur *p
 			}
 		}
 		// Leave existing splits and room around the CH3 interrupts.
-		if y%8 != 0 || usedLine[y] || y == 80 || y == 120 {
+		if y%8 != 0 || usedLine[y] {
 			continue
 		}
 		for g := range 8 {
@@ -206,7 +354,7 @@ func addColors(rom []byte, packets []colorPacket, wave *waveStream, audio, limit
 	var cache [512]probeTile
 	copy(cache[:], dict)
 	offsets := packetOffsets(rom, packets[0])
-	v2FX := len(rom) > 0x1ff7 && rom[0x1ff7] == 2
+	v3FX := len(rom) > 0x1ff7 && rom[0x1ff7] >= 3
 	for i, p := range packets {
 		pkt := rom[p.start:p.end]
 		if len(out)%16384+len(pkt)+9*counts[i]+1 > 16384 {
@@ -214,12 +362,12 @@ func addColors(rom []byte, packets []colorPacket, wave *waveStream, audio, limit
 		}
 		copy(cache[p.cursor:], p.updates)
 		next := packetOffsets(rom, packets[(i+1)%len(packets)])
-		if v2FX {
+		if v3FX {
 			allWrites := append([]rasterWrite(nil), p.writes...)
 			for _, c := range p.choices[:counts[i]] {
 				allWrites = append(allWrites, c.write)
 			}
-			fxBytes := serializeFX(p.fx, allWrites, p.odd)
+			fxBytes := serializeFXV3(&p.fx, allWrites, p.odd)
 			body := append([]byte(nil), pkt[1+p.fxLen:]...)
 			if counts[i] > 0 {
 				var trace *probeMap
@@ -232,7 +380,7 @@ func addColors(rom []byte, packets []colorPacket, wave *waveStream, audio, limit
 						shift[k] = off - uint16(1+p.fxLen)
 					}
 				}
-				p.fit.finish(frames[i], p.fx, body, shift, next, allWrites, static, &cache, trace, p.lcd)
+				p.fit.finishV3(frames[i], &p.fx, body, shift, next, allWrites, static, &cache, trace, p.lcd)
 			}
 			out = append(out, pkt[0])
 			out = append(out, fxBytes...)
@@ -343,7 +491,8 @@ func matchLocalTilesV2(src image.Image, fx, pkt []byte, at, next [360]uint16, wr
 		if line[g] == 0 || y0 < line[g] || x0 < 0 {
 			continue
 		}
-		if (int(fx[11]) == y0+16 && int(fx[12]) == x0+8) || (int(fx[15]) == y0+16 && int(fx[16]) == x0+8) {
+		if (fx[11] != 0 && abs8(int(fx[11])-(y0+16)) < 8 && abs8(int(fx[12])-(x0+8)) < 8) ||
+			(fx[15] != 0 && abs8(int(fx[15])-(y0+16)) < 8 && abs8(int(fx[16])-(x0+8)) < 8) {
 			continue
 		}
 		old := cache[id+32*int(attr&8)]
@@ -392,24 +541,16 @@ func matchLocalTilesV2(src image.Image, fx, pkt []byte, at, next [360]uint16, wr
 
 // Re-evaluate only literal map entries. Fill commands and inherited cells
 // cannot be patched independently without changing the packet layout.
-func (fit *rasterFit) finish(src image.Image, fx, pkt []byte, at, next [360]uint16, writes []rasterWrite, static []probeVariant, cache *[512]probeTile, trace *probeMap, lcd bool) {
+func (fit *rasterFit) finishV3(src image.Image, fx *nativeFX, pkt []byte, at, next [360]uint16, writes []rasterWrite, static []probeVariant, cache *[512]probeTile, trace *probeMap, lcd bool) {
 	var split [8]int
 	for i := range split {
 		split[i] = 144
 	}
-	bottom := fit.top
 	for _, w := range writes {
 		g := int(w[0] & 7)
-		split[g] = 16 + int(w[0]&120)
-		for j := range 4 {
-			c := from555(uint16(w[1+2*j]) | uint16(w[2+2*j])<<8)
-			if lcd {
-				c = cgbDisplayColor(c)
-			}
-			bottom[g*4+j] = c
-		}
+		split[g] = min(split[g], 16+int(w[0]&120))
 	}
-	phase := image.Pt(int(fx[0]&7), int(fx[1]))
+	phase := image.Pt(int(fx.sx&7), int(fx.sy))
 	var writable [360]bool
 	for k, off := range at {
 		if off == 0 || next[k] == 0 {
@@ -419,7 +560,15 @@ func (fit *rasterFit) finish(src image.Image, fx, pkt []byte, at, next [360]uint
 		if x < 0 || y < 0 || y+7 < split[pkt[off+1]&7] {
 			continue
 		}
-		if (int(fx[11]) == y+16 && int(fx[12]) == x+8) || (int(fx[15]) == y+16 && int(fx[16]) == x+8) {
+		hitSprite := false
+		for i := range fx.objCount {
+			b := fx.objs[i]
+			if b[0] != 0 && abs8(int(b[0])-(y+16)) < 8 && abs8(int(b[1])-(x+8)) < 8 {
+				hitSprite = true
+				break
+			}
+		}
+		if hitSprite {
 			continue
 		}
 		writable[k] = true
@@ -428,7 +577,7 @@ func (fit *rasterFit) finish(src image.Image, fx, pkt []byte, at, next [360]uint
 		flip := [...]int{0, 7, 56, 63}[p[1]>>5]
 		return cache[int(p[0])+32*int(p[1]&8)].pixel(i ^ flip)
 	}
-	fit.optimize(shifted(src, phase), static, pixel, bottom, split, phase, &writable)
+	fit.optimizeWrites(shifted(src, phase), static, pixel, writes, phase, &writable, lcd)
 	for k, ok := range writable {
 		if !ok {
 			continue

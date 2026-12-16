@@ -2,6 +2,7 @@ package video
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
 	"image"
 	"path/filepath"
@@ -75,12 +76,19 @@ func ExtractGBFrames(ctx context.Context, path string, fps float64, cfg core.Con
 		// ffmpeg equivalent: area); the pipeline adds the bars.
 		r := imaging.LetterboxRect(crop.Dx(), crop.Dy())
 		flags := "area"
+		if edge {
+			flags = "lanczos"
+		}
 		if cfg.Scaling == core.ScalingNearest {
 			flags = "neighbor"
 		}
 		vf += fmt.Sprintf(",scale=%d:%d:flags=%s", r.Dx()*factor, r.Dy()*factor, flags)
 	case cfg.Scaling == core.ScalingBilinear:
-		vf += fmt.Sprintf(",scale=%d:%d:flags=area", core.ScreenW*factor, core.ScreenH*factor)
+		flags := "area"
+		if edge {
+			flags = "lanczos"
+		}
+		vf += fmt.Sprintf(",scale=%d:%d:flags=%s", core.ScreenW*factor, core.ScreenH*factor, flags)
 	case cfg.Scaling == core.ScalingNearest:
 		vf += fmt.Sprintf(",scale=%d:%d:flags=neighbor", core.ScreenW, core.ScreenH)
 	}
@@ -164,7 +172,7 @@ func ExtractGBFrames(ctx context.Context, path string, fps float64, cfg core.Con
 		// Keep headroom for the four-colour tile fit. Strong sharpening
 		// amplifies the small gradients the reducer just suppressed.
 		if cfg.VideoCodec == core.CodecTVP {
-			sharpness = (sharpness*2 + 1) / 3
+			sharpness = (sharpness*4 + 2) / 5
 			contrast = (contrast*2 + 1) / 3
 		}
 		if err := autoDetail(ctx, out, picture, contrast, sharpness); err != nil {
@@ -184,6 +192,18 @@ func estimateFrames(path string, fps float64) int {
 }
 
 func ExtractAudio(path string) []byte {
+	if raw, err := ffmpeg.DecodeMonoS16HQ(path, audioRate); err == nil && len(raw) >= 2 {
+		n := len(raw) / 2
+		out := make([]byte, n*2)
+		for i := range n {
+			u := int(int16(binary.LittleEndian.Uint16(raw[2*i:]))) + 32768
+			q := min(510, (u+64)>>7)
+			a := byte(q >> 1)
+			out[2*i] = a
+			out[2*i+1] = byte(q - int(a))
+		}
+		return out
+	}
 	audio, err := ffmpeg.DecodePCMU8(path, audioRate)
 	if err != nil || len(audio) < 2 {
 		return nil

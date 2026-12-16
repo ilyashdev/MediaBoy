@@ -23,7 +23,7 @@ func CompileGB(cfg core.ConvertConfig) CompileResult {
 }
 
 func CompileGBWithProgress(cfg core.ConvertConfig, onProgress func(done, total int)) CompileResult {
-	dir := cfg.OutputDir
+	dir := core.NormalizeOutputDir(cfg.OutputDir)
 	name := cfg.Name
 	gbdkHome := cfg.GBDKHome
 
@@ -93,7 +93,11 @@ func CompileGBWithProgress(cfg core.ConvertConfig, onProgress func(done, total i
 		return CompileResult{Output: "no source files found in " + dir}
 	}
 
-	romPath := filepath.Join(objDir, name+".gb")
+	ext := ".gb"
+	if cfg.Mode != core.ModeDMG {
+		ext = ".gbc"
+	}
+	romPath := filepath.Join(objDir, name+ext)
 	args := append([]string{}, flags...)
 	args = append(args, "-o", romPath)
 	args = append(args, objFiles...)
@@ -106,7 +110,7 @@ func CompileGBWithProgress(cfg core.ConvertConfig, onProgress func(done, total i
 		allOutput.WriteString(fmt.Sprintf("\n[FAILED] link: %v\n", err))
 		return CompileResult{Output: allOutput.String()}
 	}
-	romPath = cleanBuildArtifacts(dir, romPath)
+	romPath = cleanBuildArtifacts(dir, romPath, name)
 	allOutput.WriteString(fmt.Sprintf("[OK] ROM: %s\n", romPath))
 
 	return CompileResult{
@@ -116,7 +120,7 @@ func CompileGBWithProgress(cfg core.ConvertConfig, onProgress func(done, total i
 	}
 }
 
-func cleanBuildArtifacts(dir, romPath string) string {
+func cleanBuildArtifacts(dir, romPath, name string) string {
 	final := romPath
 	if romPath != "" {
 		if dst := filepath.Join(dir, filepath.Base(romPath)); dst != romPath {
@@ -132,13 +136,38 @@ func cleanBuildArtifacts(dir, romPath string) string {
 		if e.IsDir() {
 			continue
 		}
-		switch strings.ToLower(filepath.Ext(e.Name())) {
-		case ".gb", ".gbc":
-		default:
-			_ = os.Remove(filepath.Join(dir, e.Name()))
+		fn := e.Name()
+		if isBuildArtifact(fn, name) {
+			_ = os.Remove(filepath.Join(dir, fn))
 		}
 	}
 	return final
+}
+
+func isBuildArtifact(fn, name string) bool {
+	if fn == "compile.bat" || fn == "compile.sh" || fn == name+".png" || fn == name+"_preview.jpg" {
+		return true
+	}
+	if strings.HasPrefix(fn, "img") && strings.HasSuffix(fn, ".png") {
+		mid := fn[len("img") : len(fn)-len(".png")]
+		if len(mid) > 0 {
+			digits := true
+			for i := 0; i < len(mid); i++ {
+				if mid[i] < '0' || mid[i] > '9' {
+					digits = false
+					break
+				}
+			}
+			if digits {
+				return true
+			}
+		}
+	}
+	switch strings.ToLower(filepath.Ext(fn)) {
+	case ".c", ".h", ".o", ".rel", ".lst", ".asm", ".sym", ".map", ".ihx", ".noi", ".cdb", ".adb", ".til", ".atr", ".pal", ".lk", ".rst":
+		return true
+	}
+	return false
 }
 
 func compileHiColor(lcc, dir, name string) CompileResult {
@@ -164,7 +193,7 @@ func compileHiColor(lcc, dir, name string) CompileResult {
 		return res
 	}
 	res.Success = true
-	res.ROMPath = cleanBuildArtifacts(dir, filepath.Join(dir, rom))
+	res.ROMPath = cleanBuildArtifacts(dir, filepath.Join(dir, rom), name)
 	res.Output += fmt.Sprintf("[OK] HiColor ROM: %s\n", res.ROMPath)
 	return res
 }
@@ -180,7 +209,7 @@ func GenerateBatchFile(cfg core.ConvertConfig) error {
 }
 
 func generateBatchWindows(cfg core.ConvertConfig) error {
-	dir := cfg.OutputDir
+	dir := core.NormalizeOutputDir(cfg.OutputDir)
 	name := cfg.Name
 	gbdkHome := cfg.GBDKHome
 
@@ -206,16 +235,20 @@ func generateBatchWindows(cfg core.ConvertConfig) error {
 	if cfg.Mode != core.ModeDMG {
 		flags = "-Wm-yC " + flags
 	}
+	ext := ".gb"
+	if cfg.Mode != core.ModeDMG {
+		ext = ".gbc"
+	}
 	fmt.Fprintf(&b, "set FLAGS=%s\n", flags)
 	fmt.Fprintf(&b, "for %%%%f in (*.c) do %%LCC%% %%FLAGS%% -c -o obj\\%%%%~nf.o %%%%f\n")
-	fmt.Fprintf(&b, "%%LCC%% %%FLAGS%% -o obj\\%s.gb obj\\*.o\n", name)
-	fmt.Fprintf(&b, "echo Done! ROM: obj\\%s.gb\n", name)
+	fmt.Fprintf(&b, "%%LCC%% %%FLAGS%% -o obj\\%s%s obj\\*.o\n", name, ext)
+	fmt.Fprintf(&b, "echo Done! ROM: obj\\%s%s\n", name, ext)
 
 	return os.WriteFile(filepath.Join(dir, "compile.bat"), b.Bytes(), 0644)
 }
 
 func generateBatchUnix(cfg core.ConvertConfig) error {
-	dir := cfg.OutputDir
+	dir := core.NormalizeOutputDir(cfg.OutputDir)
 	name := cfg.Name
 	gbdkHome := cfg.GBDKHome
 
@@ -242,10 +275,14 @@ func generateBatchUnix(cfg core.ConvertConfig) error {
 	if cfg.Mode != core.ModeDMG {
 		flags = "-Wm-yC " + flags
 	}
+	ext := ".gb"
+	if cfg.Mode != core.ModeDMG {
+		ext = ".gbc"
+	}
 	fmt.Fprintf(&b, "FLAGS=\"%s\"\n", flags)
 	fmt.Fprintf(&b, "for f in *.c; do \"$LCC\" $FLAGS -c -o \"obj/${f%%.c}.o\" \"$f\"; done\n")
-	fmt.Fprintf(&b, "\"$LCC\" $FLAGS -o \"obj/%s.gb\" obj/*.o\n", name)
-	fmt.Fprintf(&b, "echo \"Done! ROM: obj/%s.gb\"\n", name)
+	fmt.Fprintf(&b, "\"$LCC\" $FLAGS -o \"obj/%s%s\" obj/*.o\n", name, ext)
+	fmt.Fprintf(&b, "echo \"Done! ROM: obj/%s%s\"\n", name, ext)
 
 	return os.WriteFile(filepath.Join(dir, "compile.sh"), b.Bytes(), 0755)
 }

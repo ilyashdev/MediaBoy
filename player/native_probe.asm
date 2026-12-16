@@ -1,8 +1,22 @@
 ; Native CGB. ROM0 $2000-$3fff contains 512 2bpp tiles.
 ; MBC5 banks 1..511 contain whole frames, $ff changes bank, $00 loops.
-; $1ff0: audio enabled, bank low/high, address low/high, dictionary flag.
+; $1ff0: audio enabled, bank low/high, address low/high, mode flag.
+IF DEF(V3)
+IF DEF(CH3)
+DEF V3_VBLANK_TILES EQU 72
+ELSE
+DEF V3_VBLANK_TILES EQU 35
+ENDC
+ENDC
+IF DEF(V3) && !DEF(CH3)
+SECTION "Raster interrupt", ROM0[$48]
+    jp Raster
+SECTION "Timer interrupt", ROM0[$50]
+    jp AudioTick
+ELSE
 SECTION "Wave interrupt", ROM0[$48]
     jp Wave
+ENDC
 ; Shadow map $c000 and attributes $c400 have the hardware stride of 32.
 SECTION "Entry", ROM0[$100]
     di
@@ -46,12 +60,27 @@ IF DEF(V3)
     ld [hli], a
     dec b
     jr nz, .clear
+    ld hl, $ce70
+    ld b, 64
+.clearPal
+    ld [hli], a
+    dec b
+    jr nz, .clearPal
 ENDC
     ld a, $1c
     ldh [$ff8b], a
 Restart:
     ld a, 1
     ldh [$ff83], a ; rewind audio only when first frame is presented
+IF DEF(V3)
+    xor a
+    ld hl, $ce70
+    ld b, 64
+.restartClear
+    ld [hli], a
+    dec b
+    jr nz, .restartClear
+ENDC
     xor a
     ldh [$ff80], a
     ldh [$ff82], a
@@ -183,7 +212,13 @@ IF DEF(V3)
 ENDC
     ldh a, [$ff40]
     bit 7, a
-    jr z, .upload
+    jr z, .offUpload
+IF DEF(V3) && !DEF(CH3)
+    call Sync
+    call Upload
+    call RepeatTop
+    call RefillAudio
+ELSE
     call Sync
 IF DEF(V3)
     call RepeatTop
@@ -202,6 +237,21 @@ ENDC
     ldh [$ff4f], a
     ld a, $c4
     call Upload
+ENDC
+    jr .afterUpload
+.offUpload
+    ldh a, [$ff8b]
+    xor 4
+    ldh [$ff8b], a
+    xor a
+    ldh [$ff4f], a
+    ld a, $c0
+    call UploadRaw
+    ld a, 1
+    ldh [$ff4f], a
+    ld a, $c4
+    call UploadRaw
+.afterUpload
     call Stage
     ld hl, $ce00
     ldh a, [$ff40]
@@ -218,21 +268,22 @@ ENDC
     and a
 IF !DEF(V3)
     jr z, .maps
-ENDC
     call StartWave
+ELIF DEF(CH3)
+    call StartWave
+ELSE
+    call StartAudio
+ENDC
 .maps
     ldh a, [$ff88]
     and a
     jr z, .palette
-IF DEF(V3)
+IF DEF(V3) && !DEF(CH3)
+    call TransferTiles
+ELIF DEF(V3)
     ldh a, [$ffa0]
     ldh [$ff51], a
     ldh a, [$ffa1]
-ELSE
-    ld a, $c8
-    ldh [$ff51], a
-    xor a
-ENDC
     ldh [$ff52], a
     ldh a, [$ff89]
     ldh [$ff53], a
@@ -241,25 +292,56 @@ ENDC
     ldh a, [$ff88]
     dec a
     ldh [$ff55], a
+ELSE
+    ld a, $c8
+    ldh [$ff51], a
+    xor a
+    ldh [$ff52], a
+    ldh a, [$ff89]
+    ldh [$ff53], a
+    ldh a, [$ff8a]
+    ldh [$ff54], a
+    ldh a, [$ff88]
+    dec a
+    ldh [$ff55], a
+ENDC
 .palette
     ld a, $80
     ldh [$ff68], a
+IF DEF(V3)
+    ld c, $69
+    REPT 64
+        ld a, [hli]
+        ldh [c], a
+    ENDR
+    call ShowFX
+ELSE
     REPT 64
         ld a, [hli]
         ldh [$ff69], a
     ENDR
-IF DEF(V3)
-    call ShowFX
 ENDC
     ldh a, [$ff8b]
     and 4
     add a
-IF DEF(V3)
+IF DEF(V3) && !DEF(CH3)
     or $93
+    ldh [$ff40], a
+    ld a, [$ffff]
+    and a
+    jr nz, .refillPresent
+    call EnableIRQs
+    jr .afterPresent
+.refillPresent
+    call RefillAudio
+.afterPresent
+ELIF DEF(V3)
+    or $93
+    ldh [$ff40], a
 ELSE
     or $91
-ENDC
     ldh [$ff40], a
+ENDC
     ldh a, [$ff81]
     dec a ; one Sync already required between map and tile uploads
     ld b, a
@@ -269,6 +351,9 @@ ENDC
     call Sync
 IF DEF(V3)
     call RepeatTop
+IF !DEF(CH3)
+    call RefillAudio
+ENDC
 ENDC
     jr .hold
 
@@ -282,7 +367,82 @@ Sync:
     jr nz, .wait
     ret
 
+IF DEF(V3) && !DEF(CH3)
 Upload:
+    ld a, [$1ff0]
+    and a
+    jp z, .fast
+    ; Chunked VBlank A GDMA: 2 blocks immediately, then 8 halt-synced chunks.
+    ldh a, [$ff8b]
+    xor 4
+    ldh [$ff8b], a
+    ld c, a
+    xor a
+    ldh [$ff4f], a
+    ld a, $c0
+    ldh [$ff51], a
+    xor a
+    ldh [$ff52], a
+    ld a, c
+    ldh [$ff53], a
+    xor a
+    ldh [$ff54], a
+    ld a, 1
+    ldh [$ff55], a ; 2 blocks of Plane 0
+    halt
+    ld a, 9
+    ldh [$ff55], a ; +10 = 12
+    halt
+    ld a, 9
+    ldh [$ff55], a ; +10 = 22
+    halt
+    ld a, 9
+    ldh [$ff55], a ; +10 = 32
+    halt
+    ld a, 5
+    ldh [$ff55], a ; +6 = 38 (Plane 0 complete)
+    ld a, 1
+    ldh [$ff4f], a
+    ld a, $c4
+    ldh [$ff51], a
+    xor a
+    ldh [$ff52], a
+    ldh a, [$ff8b]
+    ldh [$ff53], a
+    xor a
+    ldh [$ff54], a
+    ld a, 1
+    ldh [$ff55], a ; 2 blocks of Plane 1
+    halt
+    ld a, 9
+    ldh [$ff55], a ; +10 = 12
+    halt
+    ld a, 9
+    ldh [$ff55], a ; +10 = 22
+    halt
+    ld a, 9
+    ldh [$ff55], a ; +10 = 32
+    halt
+    ld a, 5
+    ldh [$ff55], a ; +6 = 38 (Plane 1 complete)
+    ret
+.fast
+    ldh a, [$ff8b]
+    xor 4
+    ldh [$ff8b], a
+    xor a
+    ldh [$ff4f], a
+    ld a, $c0
+    call UploadRaw
+    ld a, 1
+    ldh [$ff4f], a
+    ld a, $c4
+.fallthrough
+ENDC
+IF !DEF(V3) || DEF(CH3)
+Upload:
+ENDC
+UploadRaw:
     ldh [$ff51], a
     xor a
     ldh [$ff52], a
@@ -306,6 +466,249 @@ LoadTiles:
     bit 4, d
     jr z, .copy
     ret
+IF DEF(V3) && !DEF(CH3)
+StartAudio:
+    ld a, [$1ff0]
+    and a
+    ret z
+    push hl
+    ldh a, [$ff40]
+    bit 7, a
+    jr nz, .rewind
+    ; Boot: initialize 4 idle DACs, 20-sample ramp, and prefill Refresh 0.
+    ld a, $80
+    ldh [$ff26], a
+    xor a
+    ldh [$ff24], a
+    ldh [$ff25], a
+    ldh [$ff12], a
+    ldh [$ff17], a
+    ldh [$ff1a], a
+    ldh [$ff21], a
+    ld a, $08
+    ldh [$ff12], a
+    ldh [$ff17], a
+    ldh [$ff21], a
+    ld a, $80
+    ldh [$ff1a], a
+    xor a
+    ldh [$ffa5], a
+    ld hl, $c800
+    ld b, 20
+    ld a, 1
+.ramp
+    ld [hli], a
+    inc a
+    dec b
+    jr nz, .ramp
+    ld a, 20
+    ldh [$ffa4], a
+.rewind
+    ld hl, $1ff1
+    FOR i, 4
+        ld a, [hli]
+        ldh [$ff84+i], a
+    ENDR
+    pop hl
+    ld a, 21
+    ldh [$ffa6], a
+    ldh a, [$ff40]
+    bit 7, a
+    ret nz
+    jp RefillAudio
+
+EnableIRQs:
+    ld a, $40
+    ldh [$ff41], a
+    ld a, [$1ff0]
+    and a
+    jr z, .silent
+    xor a
+    ldh [$ff04], a
+    ld a, $c7
+    ldh [$ff06], a
+    ld a, $f0
+    ldh [$ff05], a
+    ld a, 5
+    ldh [$ff07], a
+    xor a
+    ldh [$ff0f], a
+    ld a, 6
+    ld [$ffff], a
+    ei
+    ret
+.silent
+    xor a
+    ldh [$ff0f], a
+    ld a, 2
+    ld [$ffff], a
+    ei
+    ret
+
+TransferTiles:
+    ldh a, [$ffa0]
+    ldh [$ff51], a
+    ldh a, [$ffa1]
+    ldh [$ff52], a
+    ldh a, [$ff89]
+    ldh [$ff53], a
+    ldh a, [$ff8a]
+    ldh [$ff54], a
+    ldh a, [$ff88]
+    ld b, a
+    ld a, [$1ff0]
+    and a
+    jr z, .single
+    ldh a, [$ff40]
+    bit 7, a
+    jr z, .single
+    ld a, b
+    cp 4
+    jr c, .single
+    ; First chunk: 3 tiles immediately, then up to 8 per AudioTick.
+    ; CGB GDMA auto-increments FF51-FF54 across chunks.
+    ld a, 2
+    ldh [$ff55], a
+    ld a, b
+    sub 3
+    ld b, a
+.chunkLoop
+    halt
+    ld a, b
+    cp 9
+    jr c, .single
+    ld a, 7
+    ldh [$ff55], a
+    ld a, b
+    sub 8
+    ld b, a
+    jr .chunkLoop
+.single
+    ld a, b
+    dec a
+    ldh [$ff55], a
+    ret
+
+AudioTick:
+    push af
+    push hl
+    ld h, $c8
+    ldh a, [$ffa5]
+    ld l, a
+    inc a
+    ldh [$ffa5], a
+    ld l, [hl]
+    ld h, $10
+    ld a, [hl]
+    ldh [$ff24], a
+    inc h
+    ld a, [hl]
+    ldh [$ff25], a
+    pop hl
+    pop af
+    reti
+
+RefillAudio:
+    ld a, [$1ff0]
+    and a
+    ret z
+    push bc
+    push de
+    push hl
+    ldh a, [$ff84]
+    ld [$2000], a
+    ldh a, [$ff85]
+    ld [$3000], a
+    ldh a, [$ff86]
+    ld e, a
+    ldh a, [$ff87]
+    ld d, a
+    ld b, $c8
+    ldh a, [$ffa4]
+    ld c, a
+    ; Seven 22-sample groups. Bits 7..1 select absolute mu-law
+    ; (1) or DPCM (0). Bit 0 is a sentinel, shifted out last.
+    ld h, HIGH(DpcmStep)
+    ld a, [de]
+    ldh [$ffa9], a
+    inc de
+    bit 7, d
+    jr z, .group
+    call .advance
+.group
+    ld a, 11
+    ldh [$ffa8], a
+    ldh a, [$ffa9]
+    add a
+    ldh [$ffa9], a
+    jp z, .done
+    jr c, .decode1
+    FOR mode, 2
+.decode{d:mode}
+        FOR half, 2
+            ld a, [de]
+            IF half == 0
+                swap a
+            ENDC
+            and $0f
+            IF mode == 0
+                or LOW(DpcmStep)
+                ld l, a
+                ldh a, [$ffa6]
+                add a, [hl]
+            ELSE
+                or LOW(MuLawLevel)
+                ld l, a
+                ld a, [hl]
+            ENDC
+            ; DPCM following mu-law predicts from the last absolute sample.
+            IF mode == 0 || half == 1
+                ldh [$ffa6], a
+            ENDC
+            ld [bc], a
+            inc c
+        ENDR
+        inc de
+        bit 7, d
+        jr z, .nowrap{d:mode}
+        call .advance
+.nowrap{d:mode}
+        ldh a, [$ffa8]
+        dec a
+        ldh [$ffa8], a
+        jr nz, .decode{d:mode}
+        jp .group
+    ENDR
+.done
+    ld a, c
+    ldh [$ffa4], a
+    ld a, e
+    ldh [$ff86], a
+    ld a, d
+    ldh [$ff87], a
+    ldh a, [$ff80]
+    ld [$2000], a
+    ldh a, [$ff82]
+    ld [$3000], a
+    pop hl
+    pop de
+    pop bc
+    ret
+.advance
+    ld de, $4000
+    ldh a, [$ff84]
+    inc a
+    ldh [$ff84], a
+    jr nz, .map
+    ld a, 1
+    ldh [$ff85], a
+.map
+    ldh a, [$ff85]
+    ld [$3000], a
+    ldh a, [$ff84]
+    ld [$2000], a
+    ret
+ELSE
 StartWave:
 IF DEF(V3)
     and a
@@ -411,7 +814,20 @@ ENDC
 .trigger
     ld a, $80
     ldh [$ff1a], a
+IF DEF(V3)
+    ldh a, [$ff45]
+    cp 42
+    jr z, .p38
+    cp 119
+    jr z, .p38
+    ld a, $ed ; period 275 for 39-line slot
+    jr .setPeriod
+.p38
+    ld a, $f4 ; period 268 for 38-line slot
+.setPeriod
+ELSE
     ld a, $f6 ; period 266, allow for wave RAM reload during 38-line slot
+ENDC
     ldh [$ff1d], a
     ld a, $86
     ldh [$ff1e], a
@@ -468,6 +884,7 @@ ELSE
     pop hl
     pop af
     reti
+ENDC
 ENDC
 Bitmap:
     ld c, 9
@@ -536,7 +953,7 @@ ENDC
     dec b
 IF DEF(V3)
     ld a, b
-    cp 88
+    cp V3_VBLANK_TILES
     jr nz, .rawNext
     call StreamTiles
 .rawNext
@@ -655,7 +1072,7 @@ ENDC
     ldh [$ff8c], a
     jr z, .end
 IF DEF(V3)
-    cp 88
+    cp V3_VBLANK_TILES
     jr nz, .nextTile
     call StreamTiles
 .nextTile
@@ -676,8 +1093,26 @@ ENDC
 .end
     ret
 ASSERT @ <= $1000
+IF DEF(V3) && !DEF(CH3)
+SECTION "PCM NR50 table", ROM0[$1000]
+LvlNR50:
+    db $00, $00, $00, $01, $11, $12, $22, $23, $33, $34, $44, $45, $55, $56, $66, $67
+    db $77, $72, $22, $24, $44, $25, $45, $26, $55, $44, $56, $54, $66, $64, $44, $47
+    db $77, $45, $75, $44, $55, $76, $54, $56, $44, $46, $66
+SECTION "DPCM step table", ROM0[$1080]
+DpcmStep:
+    db 0, 1, 255, 2, 254, 3, 253, 4, 0, 252, 6, 250, 9, 247, 14, 242
+MuLawLevel:
+    db 0, 5, 9, 12, 15, 17, 19, 20, 22, 23, 25, 27, 30, 33, 37, 42
+SECTION "PCM NR51 table", ROM0[$1100]
+LvlNR51:
+    db $00, $01, $11, $11, $11, $11, $11, $11, $11, $11, $11, $11, $11, $11, $11, $11
+    db $11, $17, $77, $73, $33, $73, $33, $73, $33, $37, $33, $37, $33, $37, $77, $73
+    db $33, $77, $37, $7f, $77, $37, $7f, $77, $ff, $f7, $77
+ELSE
 SECTION "Wave dictionary", ROM0[$1000]
     ds 512, 0
+ENDC
 IF DEF(V3)
 SECTION "Native effects", ROM0[$1400]
 ; HL points to the still undecoded GDMA tail. Only the completed
@@ -699,7 +1134,7 @@ StreamTiles:
     ldh [$ff54], a
     ld c, a
     ldh a, [$ff88]
-    sub 88
+    sub V3_VBLANK_TILES
     push af
     ; Advance the destination by 16 bytes per early tile.
     push hl
@@ -714,7 +1149,7 @@ StreamTiles:
     ld a, l
     ldh [$ff8a], a
     pop hl
-    ld a, 88
+    ld a, V3_VBLANK_TILES
     ldh [$ff88], a
     pop af
     dec a
@@ -782,49 +1217,55 @@ ReadFX:
 .noRaster
     ld a, $ff
     ld [hl], a
-    ; Sprite 0: OAM ($ce42..$ce45) and OBJ0 palette ($ce4a..$ce4f).
+    ; Up to 10 OBJ sprites ($ce42..$ce69) and 8 OBJ palettes ($ce70..$ceaf).
     bit 1, c
-    jr z, .zeroObj0
-    FOR i, 4
+    jp z, .zeroObjs
+    ld a, [de]
+    inc de
+    ld b, a ; objCount 1..10
+    push bc
+    ld a, [de]
+    inc de
+    ld c, a ; palMask
+    FOR p, 8
+        bit p, c
+        jr z, .skipPal{d:p}
+        FOR j, 6
+            ld a, [de]
+            inc de
+            ld [$ce70+8*p+2+j], a
+        ENDR
+.skipPal{d:p}
+    ENDR
+    pop bc
+    ld hl, $ce42
+    ld a, 10
+    sub b
+    push af
+.objCopy
+    REPT 4
         ld a, [de]
         inc de
-        ld [$ce42+i], a
+        ld [hli], a
     ENDR
-    FOR i, 6
-        ld a, [de]
-        inc de
-        ld [$ce4a+i], a
-    ENDR
-    jr .checkObj1
-.zeroObj0
+    dec b
+    jr nz, .objCopy
+    pop af
+    jr z, .checkScroll
+    ld b, a
     xor a
-    FOR i, 4
-        ld [$ce42+i], a
-    ENDR
-    FOR i, 6
-        ld [$ce4a+i], a
-    ENDR
-.checkObj1
-    bit 2, c
-    jr z, .zeroObj1
-    FOR i, 4
-        ld a, [de]
-        inc de
-        ld [$ce46+i], a
-    ENDR
-    FOR i, 6
-        ld a, [de]
-        inc de
-        ld [$ce50+i], a
-    ENDR
+.objZeroRem
+    ld [hli], a
+    inc l
+    inc l
+    inc l
+    dec b
+    jr nz, .objZeroRem
     jr .checkScroll
-.zeroObj1
+.zeroObjs
     xor a
-    FOR i, 4
-        ld [$ce46+i], a
-    ENDR
-    FOR i, 6
-        ld [$ce50+i], a
+    FOR i, 10
+        ld [$ce42+4*i], a
     ENDR
 .checkScroll
     bit 0, c
@@ -891,33 +1332,46 @@ ReadFX:
     pop bc
     ret
 ShowFX:
+    push de
     ld hl, $ce40
     ld a, [hli]
     ldh [$ff43], a
     ld a, [hli]
     ldh [$ff42], a
-    FOR i, 8
+    ld de, $fe00
+    REPT 40
         ld a, [hli]
-        ld [$fe00+i], a
+        ld [de], a
+        inc e
     ENDR
-    FOR i, 2
-        ld a, $82+i*8
-        ldh [$ff6a], a
-        REPT 6
-            ld a, [hli]
-            ldh [$ff6b], a
-        ENDR
+    ld hl, $ce70
+    ld a, $80
+    ldh [$ff6a], a
+    ld c, $6b
+    REPT 64
+        ld a, [hli]
+        ldh [c], a
     ENDR
+    pop de
     ldh a, [$ffa2]
     xor 1
     ldh [$ffa2], a
 ResetEvents:
     xor a
     ldh [$ffa3], a
+IF DEF(CH3)
     ld a, 3
     ldh [$ffa4], a
     ldh [$ff45], a
     ret
+ELSE
+    ldh a, [$ffa2]
+    ld h, a
+    ld l, 0
+    ld a, [hl]
+    ldh [$ff45], a
+    ret
+ENDC
 
 ; Preserve the full top palette while $ce00 becomes the next delta base.
 SaveTop:
@@ -933,16 +1387,23 @@ SaveTop:
 RepeatTop:
     ldh a, [$ffa2]
     ld h, a
+    ld l, 0
+    ld a, [hl]
+    cp $ff
+    jp z, .skip
     ld l, $80
     ld a, $80
     ldh [$ff68], a
+    ld c, $69
     REPT 64
         ld a, [hli]
-        ldh [$ff69], a
+        ldh [c], a
     ENDR
+.skip
     jp ResetEvents
 
 Raster:
+IF DEF(CH3)
     ldh a, [$ffa2]
     ld h, a
     ldh a, [$ffa3]
@@ -978,7 +1439,41 @@ NextEvent:
     pop hl
     pop af
     reti
+ELSE
+    push af
+    push hl
+    ldh a, [$ffa2]
+    ld h, a
+    ldh a, [$ffa3]
+    ld l, a
+    add 10
+    ldh [$ffa3], a
+    ld l, a
+    ld a, [hl]
+    ldh [$ff45], a
+    ld a, l
+    sub 9
+    ld l, a
+    ld a, [hli]
+    ldh [$ff68], a
+    ei
+.wait
+    ldh a, [$ff41]
+    and 3
+    jr nz, .wait
+    REPT 8
+        ld a, [hli]
+        ldh [$ff69], a
+    ENDR
+    pop hl
+    pop af
+    reti
+ENDC
 ASSERT @ <= $1ff0
 SECTION "Raster format", ROM0[$1ff7]
-    db 2
+IF DEF(CH3)
+    db 3
+ELSE
+    db 4
+ENDC
 ENDC

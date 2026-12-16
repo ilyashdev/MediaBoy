@@ -19,6 +19,7 @@ def main():
     parser.add_argument("--assemble", action="store_true", help="rebuild the chosen embedded player with RGBDS")
     parser.add_argument("--build", action="store_true", help="build the application and CLI")
     parser.add_argument("--codec", default="tvp", choices=["tvp", "native3", "dmg", "tvp-dmg"])
+    parser.add_argument("--audio-codec", default="dpcm", choices=["dpcm", "ch3"])
     parser.add_argument("--clip", type=Path, help="encode a clip and verify the resulting ROM")
     parser.add_argument("--rom", type=Path, help="verify an existing ROM instead of encoding")
     parser.add_argument("--core", type=Path, default=ROOT / "build/v3/sameboy_libretro.dll")
@@ -80,12 +81,15 @@ def main():
             def rgbds(name):
                 local = player / (name + ".exe")
                 return local if os.name == "nt" and local.exists() else name
-            asm = folder / "dmg.asm" if dmg else player / "native_probe.asm"
-            target = folder / ("dmg.bin" if dmg else "native3.bin")
-            run("assemble", rgbds("rgbasm"), *([] if dmg else ["-D", "V3"]),
-                "-o", out / "player.o", asm)
-            run("link", rgbds("rgblink"), "-o", out / "player.bin", out / "player.o")
-            target.write_bytes((out / "player.bin").read_bytes())
+            if dmg:
+                run("assemble", rgbds("rgbasm"), "-o", out / "player.o", folder / "dmg.asm")
+                run("link", rgbds("rgblink"), "-o", out / "player.bin", out / "player.o")
+                (folder / "dmg.bin").write_bytes((out / "player.bin").read_bytes())
+            else:
+                for suffix, defs in [("", ["-D", "V3"]), ("_ch3", ["-D", "V3", "-D", "CH3"])]:
+                    run("assemble" + suffix, rgbds("rgbasm"), *defs, "-o", out / f"player{suffix}.o", player / "native_probe.asm")
+                    run("link" + suffix, rgbds("rgblink"), "-o", out / f"player{suffix}.bin", out / f"player{suffix}.o")
+                    (folder / f"native3{suffix}.bin").write_bytes((out / f"player{suffix}.bin").read_bytes())
         if args.suite != "none":
             cmd = ["go", "test", "-count=1", "./..." if args.suite == "all" else "./internal/video"]
             if args.suite in ("dmg","native"):
@@ -100,9 +104,11 @@ def main():
         if args.clip:
             clip = args.clip.resolve()
             if not rom:
+                audio_args = ["-audio-codec", args.audio_codec] if args.codec in ("tvp", "native3") else []
                 data = run("encode", out/"MediaBoy.com" if os.name=="nt" else exe,
                            "video",clip,"-o",out,"-name","Video","-codec",args.codec,
                            "-fps","24","-quality","75","-max-mb","8","-scaling","bilinear",
+                           *audio_args,
                            *(["-auto-detail"] if args.auto_detail else []))
                 rom = out / ("Video.gb" if args.codec in ("dmg", "tvp-dmg") else "Video.gbc")
                 results["summary"].extend(line for line in data.splitlines()

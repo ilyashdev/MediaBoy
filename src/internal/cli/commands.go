@@ -6,7 +6,6 @@ import (
 	"flag"
 	"fmt"
 	"image"
-	"image/gif"
 	"os"
 	"path/filepath"
 	"strings"
@@ -210,13 +209,14 @@ func (co *clipOpts) config(o *common, fallback string) (core.ConvertConfig, erro
 }
 
 type codecOpts struct {
-	codec   string
-	raster  *choice
-	lcd     bool
-	ordered bool
-	nearPal bool
-	nearAud bool
-	fit     *choice
+	codec      string
+	raster     *choice
+	audioCodec *choice
+	lcd        bool
+	ordered    bool
+	nearPal    bool
+	nearAud    bool
+	fit        *choice
 }
 
 func (c *codecOpts) register(fs *flag.FlagSet, withAudio bool) {
@@ -227,7 +227,9 @@ func (c *codecOpts) register(fs *flag.FlagSet, withAudio bool) {
 	fs.BoolVar(&c.ordered, "ordered", false, "TVP (GBC): add subtle dithering on smooth gradients to reduce banding (slightly softer detail)")
 	fs.BoolVar(&c.nearPal, "near-palette", false, "TVP (GBC): reuse nearly identical colors between frames to save ROM space")
 	if withAudio {
-		fs.BoolVar(&c.nearAud, "near-audio", false, "TVP (GBC): allow small 1-step audio rounding to save ROM space (slightly more hiss)")
+		c.audioCodec = newChoice("", "hybrid", "nr50+nr51", "dpcm", "ch3")
+		fs.Var(c.audioCodec, "audio-codec", "TVP (GBC): hybrid (DPCM + mu-law, 9198 Hz, default, aliases nr50+nr51 and dpcm) or ch3 (CH3 wave at 7645 Hz, smaller ROM, more video tiles)")
+		fs.BoolVar(&c.nearAud, "near-audio", false, "TVP (GBC, -audio-codec ch3): allow small 1-step audio rounding to save ROM space (slightly more hiss)")
 	}
 	c.fit = newChoice(videoFitWords[videoFitTrim], videoFitWords...)
 	fitHelp := "`mode` when the clip does not fit -max-mb: trim (shorten it), quality (lower the quality until it fits)"
@@ -251,11 +253,19 @@ func (c *codecOpts) apply(cfg *core.ConvertConfig, allowSplit, mute bool) (int, 
 	if !cfg.VideoCodec.IsTVP() && c.lcd {
 		return 0, usagef("-lcd requires -codec tvp or tvp-dmg")
 	}
-	if cfg.VideoCodec != core.CodecTVP && (c.ordered || c.nearPal || c.nearAud || c.raster.index() != int(core.RasterAuto)) {
-		return 0, usagef("-ordered, -raster, -near-palette and -near-audio require -codec tvp")
+	audioCodec := core.TVPAudioDPCM
+	audioSelected := c.audioCodec != nil && c.audioCodec.value != ""
+	if audioSelected && c.audioCodec.value == "ch3" {
+		audioCodec = core.TVPAudioCH3
+	}
+	if cfg.VideoCodec != core.CodecTVP && (c.ordered || c.nearPal || c.nearAud || audioSelected || c.raster.index() != int(core.RasterAuto)) {
+		return 0, usagef("-ordered, -raster, -near-palette, -audio-codec and -near-audio require -codec tvp")
 	}
 	if c.nearAud && mute {
 		return 0, usagef("-near-audio conflicts with -mute")
+	}
+	if c.nearAud && audioCodec != core.TVPAudioCH3 {
+		return 0, usagef("-near-audio requires -audio-codec ch3 (DPCM is fixed-rate)")
 	}
 	fitIdx := c.fit.index()
 	if fitIdx == videoFitSplit && (!allowSplit || cfg.VideoCodec.IsTVP()) {
@@ -270,6 +280,7 @@ func (c *codecOpts) apply(cfg *core.ConvertConfig, allowSplit, mute bool) (int, 
 	cfg.TVPLCD = c.lcd
 	cfg.TVPOrdered = c.ordered
 	cfg.TVPNearPalette = c.nearPal
+	cfg.TVPAudio = audioCodec
 	cfg.TVPNearAudio = c.nearAud
 	cfg.TVPRaster = core.RasterMode(c.raster.index())
 	return fitIdx, nil
@@ -279,6 +290,8 @@ func setupGIF(fs *flag.FlagSet, o *common) func(context.Context, []string) error
 	o.register(fs, false)
 	var co clipOpts
 	co.register(fs, core.ScalingBilinear)
+	fs.IntVar(&co.contrast, "contrast", 0, "midtone contrast boost, 0-100")
+	fs.IntVar(&co.sharpness, "sharpness", 0, "edge enhancement after scaling, 0-100")
 	var tvp codecOpts
 	tvp.register(fs, false)
 	return func(ctx context.Context, files []string) error {
@@ -294,20 +307,11 @@ func setupGIF(fs *flag.FlagSet, o *common) func(context.Context, []string) error
 		if err != nil {
 			return err
 		}
-		f, err := os.Open(path)
+		src, delays, err := imaging.DecodeFrames(path)
 		if err != nil {
 			return err
 		}
-		m, err := gif.DecodeAll(f)
-		f.Close()
-		if err != nil {
-			return fmt.Errorf("GIF decode error: %w", err)
-		}
-		src := imaging.GIFToFrames(m)
-		if len(src) == 0 {
-			return errors.New("the GIF has no frames")
-		}
-		fps := video.GIFFPS(m.Delay)
+		fps := video.GIFFPS(delays)
 		fmt.Fprintf(os.Stderr, "Loaded %s: %d frames @ %.1f fps\n", filepath.Base(path), len(src), fps)
 
 		var mt meter
@@ -322,18 +326,18 @@ func setupGIF(fs *flag.FlagSet, o *common) func(context.Context, []string) error
 			if cfg.VideoCodec.IsDMG() {
 				label = "Encoding TVP DMG"
 			}
-			res, err = video.BuildTVPGIF(ctx, frames, m.Delay, cfg, fitIdx == videoFitQuality, mt.frames(label))
+			res, err = video.BuildTVPGIF(ctx, frames, delays, cfg, fitIdx == videoFitQuality, mt.frames(label))
 			if err != nil {
 				return err
 			}
 			mt.end()
-			return wroteClipDuration(cfg, res, video.GIFDuration(m.Delay, res.FramesUsed), video.GIFDuration(m.Delay, res.FramesTotal), res.Quality, fitIdx, "frames")
+			return wroteClipDuration(cfg, res, video.GIFDuration(delays, res.FramesUsed), video.GIFDuration(delays, res.FramesTotal), res.Quality, fitIdx, "frames")
 		}
 		quality := cfg.Quality
 		if fitIdx == videoFitQuality {
-			res, quality, err = video.BuildGIFFit(ctx, frames, m.Delay, cfg.MaxVideoMB, video.NewPaletteCache(), mt.frames("Fitting frames"))
+			res, quality, err = video.BuildGIFFit(ctx, frames, delays, cfg.MaxVideoMB, video.NewPaletteCache(), mt.frames("Fitting frames"))
 		} else {
-			res, err = video.BuildGIF(ctx, frames, m.Delay, quality, cfg.MaxVideoMB, mt.fit(false))
+			res, err = video.BuildGIF(ctx, frames, delays, quality, cfg.MaxVideoMB, mt.fit(false))
 		}
 		if err != nil {
 			return err
@@ -455,7 +459,7 @@ func wroteClipDuration(cfg core.ConvertConfig, res video.Result, usedSec, totalS
 		return err
 	}
 	qualityText := fmt.Sprintf("quality %d %%", video.PercentFromQuality(quality))
-	if fit == videoFitQuality {
+	if fit == videoFitQuality && !cfg.VideoCodec.IsTVP() {
 		qualityText = "average " + qualityText
 	}
 	fmt.Fprintf(os.Stderr, "%s, %d/%d %s, %s\n", formatBytes(len(res.ROM)), res.FramesUsed, res.FramesTotal, unit, qualityText)
@@ -500,7 +504,7 @@ func setupMusic(fs *flag.FlagSet, o *common) func(context.Context, []string) err
 	fs.Var(target, "target", "`target`: gbc (colour, up to 16384 Hz, GBC only) or gb (4 shades, up to 8192 Hz, any Game Boy)")
 	rate := fs.Int("rate", 0, fmt.Sprintf("PCM sample rate in Hz: %s for gbc, %s for gb (default: the highest)",
 		joinInts(music.PCMRatesCGB), joinInts(music.PCMRatesDMG)))
-	dpcm := fs.Bool("dpcm", true, "store PCM as 4-bit DPCM, half the size (false: 8-bit, a little clearer)")
+	dpcm := fs.Bool("dpcm", true, "use hybrid 4-bit DPCM / mu-law compression (false: one byte per level)")
 	maxMB := fs.Int("max-mb", 8, "maximum ROM size in MB, 1–8")
 	fit := newChoice(musicFitWords[music.OverflowTrim], musicFitWords...)
 	fs.Var(fit, "fit", "`mode` when the music does not fit -max-mb: trim (cut the playlist), "+

@@ -119,9 +119,9 @@ func TestNative3TwoPass(t *testing.T) {
 	if err != nil || !bytes.Equal(a, b) {
 		t.Fatal("unstable second pass", err)
 	}
-	// This fixture fits in 5.5 kB with its trial packets, but the
+	// This fixture fits in 5.8 kB with its trial packets, but the
 	// enhanced stream would cross that limit. Keep all six frames.
-	small, count, err := build(t.Context(), 16384+5500, nil)
+	small, count, err := build(t.Context(), 16384+5800, nil)
 	if err != nil || count != n || len(small) >= len(a) {
 		t.Fatal("detail displaced the tail", count, len(small), len(a), err)
 	}

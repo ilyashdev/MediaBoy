@@ -31,6 +31,15 @@ func SanitizeName(name string) string {
 	return s
 }
 
+// NormalizeOutputDir trims dir and falls back to "out" when empty.
+func NormalizeOutputDir(dir string) string {
+	dir = strings.TrimSpace(dir)
+	if dir == "" {
+		return "out"
+	}
+	return dir
+}
+
 // NameFromPath is the project name for a source file: its base name.
 func NameFromPath(path string) string {
 	return SanitizeName(strings.TrimSuffix(filepath.Base(path), filepath.Ext(path)))

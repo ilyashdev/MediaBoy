@@ -49,10 +49,14 @@ toolchain for still images and music, and plays full-motion video on real hardwa
   and a per-ROM size cap (1-8 MB) with trim / fit / split options, where fit
   holds the whole clip at the best quality the size allows.
 - **TVP (Tile Video Player, GBC)**: default video engine for Game Boy Color with
-  160x144 tile playback and 4-bit CH3 audio (9198 Hz). Uses adaptive tile training,
-  one-frame lookahead, dynamic mid-frame palette splits (`-raster auto|off|max`),
-  two sprites, sub-tile scrolling, and single-refresh cadence (e.g. 2-3-2-3 for
-  24 fps).
+  160x144 tile playback and selectable audio: **Hybrid DPCM / μ-law** (4-bit
+  DPCM + μ-law on NR50+NR51, 43 levels at 9198 Hz, default) or **Standard CH3 Wave**
+  (`-audio-codec ch3`, 4-bit Wave RAM at ~7645 Hz with dictionary compression
+  and a higher video tile budget; also used automatically for GIFs and
+  muted/silent videos for up to 127 video tiles/frame). Uses adaptive tile
+  training, one-frame lookahead, dynamic mid-frame palette splits
+  (`-raster auto|off|max`), up to 10 sprites, sub-tile scrolling, and
+  single-refresh cadence (e.g. 2-3-2-3 for 24 fps).
 - **TVP DMG (Game Boy, 4 shades)**: exports `.gb` ROMs with CH3 audio for the
   original Game Boy at up to 19.9 fps (higher rates are resampled to keep
   playback speed). Uses adaptive tone mapping, edge-aware dithering, shared VRAM
@@ -61,9 +65,10 @@ toolchain for still images and music, and plays full-motion video on real hardwa
   and sharpness sliders as reference strengths, smoothing across similar frames
   and resetting on scene cuts (`-auto-detail`).
 - **Music -> ROM**: a playlist player with cover art, title, track number,
-  play/pause, elapsed time and a progress bar. PCM uses NR50 and NR51 together
-  for 43 output levels (instead of 8), noise-shaped, at up to 16384 Hz on CGB;
-  tracks play one after another. MIDI and audio can also become chiptune.
+  play/pause, elapsed time and a progress bar. PCM uses Hybrid 4-bit DPCM / μ-law
+  compression (`-dpcm`, default on) over NR50 and NR51 for 43 output levels
+  (instead of 8), noise-shaped, at up to 16384 Hz on CGB; tracks play one after
+  another. MIDI and audio can also become chiptune.
 
 ### TVP settings
 
@@ -81,8 +86,13 @@ toolchain for still images and music, and plays full-motion video on real hardwa
   gradients to reduce banding, making fine detail slightly softer.
 - **Softer color matching** (`-near-palette`, GBC): reuses colors within one
   RGB555 step between frames to save ROM space with minimal color shift.
-- **Compact audio** (`-near-audio`, GBC): allows 1-step rounding on 4-bit CH3
-  audio samples to compress audio further; may add faint hiss.
+- **Audio codec** (`-audio-codec hybrid|ch3`, GBC, default `hybrid`, aliases `dpcm`
+  and `nr50+nr51`): `hybrid` uses 43-level 4-bit DPCM + μ-law at 9198 Hz (fixed
+  size, up to 90 video tiles/frame). `ch3` uses standard CH3 Wave RAM at ~7645 Hz
+  with dictionary compression (smaller audio, up to 127 video tiles/frame;
+  automatically used for GIFs and muted/silent videos).
+- **Compact audio** (`-near-audio`, GBC with `-audio-codec ch3`): allows 1-step
+  rounding on 4-bit CH3 audio samples to compress audio further; may add faint hiss.
 
 ## Getting the dependencies
 
@@ -108,7 +118,7 @@ corner of the window, and turned off at startup from the same dialog.
 
 ## Usage
 
-1. Pick a category in the toolbar (Image, GIF, Video, Music) and use its
+1. Pick a category in the toolbar (Image, Video, Music) and use its
    **Open…** / **Add Song…** button to load a file.
 2. Adjust crop / settings; for video pick the frame rate, max ROM size and
    quality. Settings are grouped into collapsible sections — click a section
@@ -131,6 +141,7 @@ MediaBoy gif cat.gif -quality 60 -letterbox
 MediaBoy gif cat.gif -codec gbvp3 -quality 60 -letterbox
 MediaBoy video clip.mp4 -fps 24 -auto-detail -fit quality
 MediaBoy video clip.mp4 -codec tvp -raster max -lcd -max-mb 4
+MediaBoy video clip.mp4 -codec tvp -audio-codec ch3 -near-audio -max-mb 4
 MediaBoy video clip.mp4 -codec tvp-dmg -fps 12.5 -max-mb 4
 MediaBoy video clip.mp4 -codec gbvp3 -fps 15 -max-mb 4 -fit split -o roms
 MediaBoy music *.mp3 -target gb -cover cover.png
@@ -193,6 +204,7 @@ src/
     deps/                 GBDK + ffmpeg auto-download
     gbdk/                 GBDK C/asset export, compiler driver, vendored libs
     music/                music player ROM export (PCM + chiptune)
+    pcm/                  idle-DAC mixer model and hybrid DPCM/μ-law encoder
     video/                TVP (CGB and DMG) and GBVP3 encoders, dmg.asm,
                           video import, and embedded player binaries
     ui/                   Fyne UI
@@ -210,18 +222,23 @@ original Game Boy:
   VBlank and HBlank, with 4-mode tile compression (raw, row dictionary, plane,
   XOR-plane).
 - **Mid-frame colors and sprites.** Up to 3 raster palette splits rewrite
-  subpalettes mid-frame, two hardware sprites patch the worst remaining tiles,
+  subpalettes mid-frame, up to 10 hardware sprites patch the worst remaining tiles,
   and sub-tile scrolling stabilizes camera pans.
 - **DMG mode.** On original Game Boy, TVP alternates between two 128-tile VRAM
   pages, keeps a shared tile cache when frames last 4+ LCD refreshes, and
   compresses tilemap updates with 6-bit row-delta masks.
-- **Audio.** Mono 4-bit CH3 PCM at 9198 Hz with optional dictionary compression.
+- **Audio.** GBC defaults to Hybrid DPCM / μ-law at 9198 Hz (or optional 4-bit CH3
+  Wave RAM at ~7645 Hz with dictionary compression, also used for GIFs and
+  muted/silent videos). DMG uses 4-bit CH3 PCM at about 7645 Hz.
 
 To rebuild the embedded TVP players with [rgbds](https://rgbds.gbdev.io) 1.0:
 
 ```bash
 rgbasm -D V3 -o native3.o player/native_probe.asm
 rgblink -o src/internal/video/native3.bin native3.o
+
+rgbasm -D V3 -D CH3 -o native3_ch3.o player/native_probe.asm
+rgblink -o src/internal/video/native3_ch3.bin native3_ch3.o
 
 rgbasm -o dmg.o src/internal/video/dmg.asm
 rgblink -o src/internal/video/dmg.bin dmg.o

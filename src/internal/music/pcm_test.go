@@ -1,6 +1,7 @@
 package music
 
 import (
+	"MediaBoy/internal/pcm"
 	"math"
 	"math/cmplx"
 	"math/rand"
@@ -47,60 +48,78 @@ func TestPCMBanks(t *testing.T) {
 	if len(banks) != 3 || banks[0][pcmBankData] != pcmNextBank || banks[1][pcmBankData] != pcmNextBank || banks[2][5] != pcmEnd {
 		t.Fatalf("bad layout")
 	}
-	if got := pcmBanksFor(float64(pcmBankData*2)/8192, 8192, true); got != 2 {
-		t.Errorf("pcmBanksFor: %d banks", got)
+	if got := PCMTrackBanks(float64(pcmBankData*2)/8192, 8192, true); got != 2 {
+		t.Errorf("PCMTrackBanks: %d banks", got)
 	}
 }
 
-// TestDPCMRoundTrip decodes the banks of a DPCM track the way the player
-// does and checks it gets the encoder's levels, in range, and that a track
-// cut to fewer banks still ends properly.
-func TestDPCMRoundTrip(t *testing.T) {
-	const rate = 16384.0
-	x := testMusic(rate)
-	conditionPCM(x, rate, 80)
-	nibbles := quantizeDPCM(pcmTargets(x, rate), rate)
-	want := dpcmLevels(nibbles)
-	for _, maxBanks := range []int{100, 2} {
-		banks, samples := encodeTrack(x, rate, true, maxBanks)
-		if len(banks) > maxBanks {
-			t.Fatalf("%d banks for a cap of %d", len(banks), maxBanks)
+func decodeHybrid(t *testing.T, banks [][]byte) []byte {
+	t.Helper()
+	var levels []byte
+	level := 0
+	for k, bank := range banks {
+		if len(bank) != 0x4000 {
+			t.Fatal("short bank")
 		}
-		lvl, n := 0, 0
-	play:
-		for _, b := range banks {
-			for i, v := range b {
-				switch {
-				case v == dpcmNext:
-					if i != pcmBankData {
-						t.Fatalf("next-bank code at %#x", i)
-					}
-					continue play
-				case v == dpcmEnd:
-					break play
-				case v>>4 == 8:
-					t.Fatalf("byte %#x would be read as a code", v)
+		for pos := 0; pos < len(bank); pos += 16 {
+			mode := bank[pos]
+			if mode == 0xff {
+				if k != len(banks)-1 {
+					t.Fatal("early end")
 				}
-				for _, nb := range []uint8{v >> 4, v & 15} {
-					if n >= samples {
-						break
+				return levels
+			}
+			if mode != 0 && mode != 16 {
+				t.Fatalf("invalid mode %x", mode)
+			}
+			for _, v := range bank[pos+1 : pos+16] {
+				for _, code := range []byte{v >> 4, v & 15} {
+					if mode == 16 {
+						level = pcm.MuLaw[code]
+					} else {
+						if code == 8 {
+							t.Fatal("reserved delta")
+						}
+						level += dpcmSteps[code]
 					}
-					lvl += dpcmSteps[nb]
-					if lvl < 0 || lvl > pcmTopLevel {
-						t.Fatalf("level %d at sample %d", lvl, n)
+					if level < 0 || level > pcmTopLevel {
+						t.Fatal("invalid decoded level")
 					}
-					if maxBanks == 100 && uint8(lvl) != want[n] {
-						t.Fatalf("sample %d: level %d, encoder had %d", n, lvl, want[n])
-					}
-					n++
+					levels = append(levels, byte(level))
 				}
 			}
 		}
-		if n != samples {
-			t.Fatalf("cap %d: played %d samples of %d", maxBanks, n, samples)
-		}
-		if lvl > 2 {
-			t.Errorf("cap %d: track ends at level %d, not silence", maxBanks, lvl)
+	}
+	t.Fatal("missing end marker")
+	return nil
+}
+
+func TestDPCMRoundTrip(t *testing.T) {
+	for _, dmg := range []bool{false, true} {
+		rate := float64(DefaultPCMRate(dmg))
+		x := testMusic(rate)
+		conditionPCM(x, rate, 80)
+		for _, limit := range []int{100, 2, 1} {
+			banks, samples := encodeTrack(x, rate, true, limit, dmg)
+			got := decodeHybrid(t, banks)
+			if len(banks) > limit || len(got) != samples || got[samples-1] > 2 {
+				t.Fatalf("bad stream: %d banks, %d/%d samples", len(banks), len(got), samples)
+			}
+			if limit == 100 && len(banks) != PCMTrackBanks(4, int(rate), true) {
+				t.Fatal("bank estimate mismatch")
+			}
+			if limit == 1 && samples != pcmCapacity(1, true) {
+				t.Fatal("unexpected cut")
+			}
+			want := pcmTargets(x[:min(len(x), pcmCapacity(limit, true)-2*int(pcmFade*rate))], rate)
+			var err float64
+			for i, v := range want {
+				d := float64(got[i]) - v
+				err += d * d
+			}
+			if math.Sqrt(err/float64(len(want))) > 1.5 {
+				t.Fatal("decoded signal diverged")
+			}
 		}
 	}
 }
@@ -189,12 +208,18 @@ func TestPCMQuality(t *testing.T) {
 		}
 		ramp := int(pcmFade * rate)
 		shaped := quantizePCM(pcmTargets(x, rate), rate)[ramp:]
-		dpcm := dpcmLevels(quantizeDPCM(pcmTargets(x, rate), rate))[ramp:]
+		banks, _ := encodeTrack(x, rate, true, 100, rate == 8192)
+		dpcm := decodeHybrid(t, banks)[ramp:]
 		snrOld := weightedSNR(x, flat(7), rate)
 		snr15 := weightedSNR(x, flat(14), rate)
 		snr43 := weightedSNR(x, flat(pcmTopLevel), rate)
 		snrNew := weightedSNR(x, levels(pcmTopLevel, func(i int) float64 { return float64(shaped[i]) }), rate)
-		snrDPCM := weightedSNR(x, levels(pcmTopLevel, func(i int) float64 { return float64(dpcm[i]) }), rate)
+		// At the maximum rate on either machine the two register
+		// writes are six of 128 machine cycles apart.
+		mix := pcm.Mixer(6.0 / 128)
+		snrDPCM := weightedSNR(x, levels(pcmTopLevel, func(i int) float64 {
+			return mix[dpcm[max(0, i-1)]][dpcm[i]]
+		}), rate)
 		t.Logf("%5.0f Hz: A-weighted SNR  8 levels %.1f dB, 15 levels %.1f dB, 43 levels %.1f dB, 43 shaped %.1f dB, DPCM %.1f dB",
 			rate, snrOld, snr15, snr43, snrNew, snrDPCM)
 		if snrNew < snr43 || snr43 < snr15+6 || snrDPCM < snr15+5 {

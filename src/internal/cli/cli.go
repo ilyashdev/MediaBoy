@@ -28,7 +28,7 @@ type command struct {
 var commands = []command{
 	{"image", "FILE", "convert a photo (jpg/png) into a GBC ROM", setupImage},
 	{"gallery", "FILE...", "bundle several photos into one ROM with ◀▶ switching", setupGallery},
-	{"gif", "FILE", "convert an animated GIF into a TVP (Tile Video Player) or GBVP3 ROM", setupGIF},
+	{"gif", "FILE", "convert an image or animated GIF into a TVP (Tile Video Player) or GBVP3 ROM", setupGIF},
 	{"video", "FILE", "convert a video into a TVP (Tile Video Player) or GBVP3 ROM", setupVideo},
 	{"music", "FILE...", "build a music player ROM from audio, MIDI, .uge or .mod files", setupMusic},
 	{"deps", "", "check for GBDK and ffmpeg, and optionally install them", setupDeps},
@@ -171,7 +171,7 @@ func (o *common) register(fs *flag.FlagSet, gbdk bool) {
 // fallback is the ROM name when -name is not given.
 func (o *common) config(fallback string) core.ConvertConfig {
 	cfg := core.DefaultConfig()
-	cfg.OutputDir = o.out
+	cfg.OutputDir = core.NormalizeOutputDir(o.out)
 	cfg.Name = fallback
 	if o.name != "" {
 		cfg.Name = core.SanitizeName(o.name)

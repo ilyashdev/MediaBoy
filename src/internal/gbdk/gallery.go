@@ -22,7 +22,7 @@ func ExportGBDKImageGallery(cfg core.ConvertConfig, imgs []image.Image) (int, er
 	if len(imgs) == 0 {
 		return 0, fmt.Errorf("no images")
 	}
-	dir := cfg.OutputDir
+	dir := core.NormalizeOutputDir(cfg.OutputDir)
 	if abs, err := filepath.Abs(dir); err == nil {
 		dir = abs
 	}

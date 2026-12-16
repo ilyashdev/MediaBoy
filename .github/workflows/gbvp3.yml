@@ -47,6 +47,13 @@ jobs:
           if ((Get-FileHash "$dir/native3.bin").Hash -ne (Get-FileHash src/internal/video/native3.bin).Hash) {
             throw 'Rebuild src/internal/video/native3.bin from player/native_probe.asm (-D V3) with RGBDS 1.0.0'
           }
+          & "$dir/rgbasm.exe" -D V3 -D CH3 -o "$dir/native3_ch3.o" player/native_probe.asm
+          if ($LASTEXITCODE) { throw 'rgbasm native3_ch3 failed' }
+          & "$dir/rgblink.exe" -o "$dir/native3_ch3.bin" "$dir/native3_ch3.o"
+          if ($LASTEXITCODE) { throw 'rgblink native3_ch3 failed' }
+          if ((Get-FileHash "$dir/native3_ch3.bin").Hash -ne (Get-FileHash src/internal/video/native3_ch3.bin).Hash) {
+            throw 'Rebuild src/internal/video/native3_ch3.bin from player/native_probe.asm (-D V3 -D CH3) with RGBDS 1.0.0'
+          }
           & "$dir/rgbasm.exe" -o "$dir/dmg.o" src/internal/video/dmg.asm
           if ($LASTEXITCODE) { throw 'rgbasm dmg failed' }
           & "$dir/rgblink.exe" -o "$dir/dmg.bin" "$dir/dmg.o"
@@ -56,4 +63,4 @@ jobs:
           }
       - name: Test the encoder and player
         working-directory: src
-        run: go test -count=1 ./internal/core ./internal/imaging ./internal/video ./internal/cli
+        run: go test -count=1 ./internal/core ./internal/imaging ./internal/pcm ./internal/music ./internal/safe ./internal/video ./internal/cli
